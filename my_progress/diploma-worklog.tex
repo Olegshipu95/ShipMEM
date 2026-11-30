@@ -616,7 +616,6 @@ LLVM. LLVM 11 делает более 100 высокоуровневых опт�
     \item Надо отчетливо понимать, где конкретно в конвейере должна быть моя
         оптимизация.
 \end{itemize}
-
 \subsection{Cache-Conscious Structure Definition}
 
 Данное учение является центральным для данного проекта, потому что рассказывает
@@ -1740,10 +1739,79 @@ perf mem позволяет узнать, какая машинная инстр
 десятом срабатывании записывается сэмпл. Остальные срабатывания продвигают счетчик. 
 То есть при подобном сценарии при частоте 4000 сэмпла в секунду и на период при
 40'000 срабатываний в секунду по формуле $\frac{40'000}{4'000}$ будет около 10 
-срабатываний в секунду.
+срабатываний на один сэмпл.
 
-Теперь получим результаты наших сэмплов:
+\paragraph{Подробное описание снятия сэмплов}
 
+Теперь получим результаты наших сэмплов.  
+\begin{verbatim}
+taskset -c 0 perf mem -t load record -U \
+     --user-callchains --call-graph dwarf --sample-cpu \
+     -o "$profile_dir/loads.data" \
+     -- taskset -c 1 "$benchmark" < "$itch" \
+     > "$profile_dir/benchmark.txt" \
+     2> "$profile_dir/record.txt"
+\end{verbatim}
+
+Для этого прогоним perf mem c внешним
+процессом на CPU-0, чтобы читать параллельно наши сэмплы из кольцевого буфера.
+Сами данные мы сохраняем со стеком (--call-graph), чтобы отфильровать потом пути
+для DeleteOrder. Сами данные появятся в loads.data.
+
+Для получения стеков и адресов инструкций команда:
+
+\begin{verbatim}
+perf script --ns --show-lost-events -i "$profile_dir/loads.data" \
+    -F comm,pid,tid,cpu,time,event,ip,sym,dso,dsoff,addr,weight,data_src \
+    > "$profile_dir/samples-with-stacks.txt"
+\end{verbatim}
+
+Можно увидеть вывод на следующем скриншоте:
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.8\textwidth]{./img/perf_script_mem.png}
+    \caption{first output of perf script}
+\end{figure}
+
+Благодаря этому выводу можно понять, на каком пути произошло чтение, чтобы
+удобно отфильровать.
+
+Однако по этому логу неудобно понять IP самой загрузки, а также модуль, смещение
+и адрес прочитанных данных. Для этого нужна команда:
+
+\begin{verbatim}
+perf script -G --ns -i "$profile_dir/loads.data" \
+    -F cpu,time,event,ip,sym,dso,dsoff,addr \
+    > "$profile_dir/samples-flat.txt"
+\end{verbatim}
+
+Теперь одна строка содержит сведения о самой инструкции чтения. Поле dsoff видно
+как "исполняемый файл" + 0x... . На скриншоте можно увидеть
+\textbf{cpptrader-performance-market\_manager+0x2c6ac}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.8\textwidth]{./img/perf-sample-flat.png}
+    \caption{second output of perf script}
+\end{figure}
+
+После я написал python скрипты, которые ищут \textbf{MarketManager::DeleteOrder}
+в логах со стеком, находит соответствие строки в плоской выгрузке, после чего
+групирует записи по модулю и смещению, после чего сохранятия отсортированный
+рейтинг. 
+
+Для получения машинного кода использовалась команда:
+\begin{verbatim}
+objdump -d -M intel "$benchmark" | rg -C 4 "^[[:space:]]*$offset:"
+\end{verbatim}
+
+Где benchmark - путь до исполняемого файла, а offset - наблюдаемая инструкция.
+Например - 2c6ac.
+
+\paragraph{Результаты профилирования}
+
+По итогу получились следующие результаты:
 
 \begin{center}
 \small
@@ -1790,6 +1858,216 @@ IP. В таблице приведены все инструкции с шест
 сэмплирования, потому что если одна инструкция попала в эту выборку пять раз, а 
 другая четыре, по одному прогону трудно сказать, какая из них устойчиво
 лидирует.
+
+
+\textbf{Повторная серия при 12\,000 сэмплов/с.}
+После прогрева снято ещё пять профилей с явными параметрами
+\texttt{-F 12000 --ldlat 30}. 
+
+\begin{center}
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Прогон & 1 & 2 & 3 & 4 & 5 & Всего \\
+\midrule
+Сэмплы чтений на CPU~1 & 256 & 264 & 239 & 269 & 247 & 1275 \\
+Сэмплы пути удаления & 68 & 70 & 64 & 64 & 69 & 335 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+
+Выборка \texttt{MarketManager::DeleteOrder} выросла
+со 141 до 335 сэмплов, а её доля среди учтённых
+чтений составила 26{,}3\%. Ниже приведены пять ведущих инструкций
+по числу сэмплов на этом пути. Все пять встретились в каждом прогоне.
+
+\begin{center}
+\small
+\begin{tabular}{llrr}
+\toprule
+Смещение & Инструкция & Сэмплы & Доля пути, \% \\
+\midrule
+\texttt{0x2c6ac} & \texttt{movups xmm1,[r14+0x10]} & 19 & 5{,}67 \\
+\texttt{0x2c6b1} & \texttt{movups xmm2,[r14+0x20]} & 19 & 5{,}67 \\
+\texttt{0x2c62f} & \texttt{mov r14,[rdx+0x70]} & 18 & 5{,}37 \\
+\texttt{0x28d48} & \texttt{mov ecx,[r14+0x8]} & 16 & 4{,}78 \\
+\texttt{0x2c62b} & \texttt{mov rax,[rdx+0x30]} & 14 & 4{,}18 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Две ведущие загрузки данных ценового уровня (\texttt{0x2c6ac}
+и \texttt{0x2c6b1}) встречались и при 4000 сэмплах/с, а в новой
+серии каждая видна во всех пяти записях. 
+
+\textbf{Повторная серия при 20\,000 сэмплов/с.}
+
+\begin{center}
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Прогон & 1 & 2 & 3 & 4 & 5 & Всего \\
+\midrule
+Сэмплы чтений на CPU~1 & 430 & 385 & 393 & 408 & 392 & 2008 \\
+Сэмплы пути удаления & 101 & 107 & 106 & 112 & 104 & 530 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+На путь удаления пришлось 26{,}4\% учтённых сэмплов. По сравнению
+с серией при 12\,000 сэмплах/с выборка на этом пути выросла с 335
+до 530 записей. Каждая из пяти ведущих инструкций встретилась во всех
+пяти прогонах. Доли в таблице рассчитаны от 530 сэмплов пути.
+
+\begin{center}
+\small
+\begin{tabular}{llrrr}
+\toprule
+Смещение & Инструкция & Сэмплы & Доля пути, \% & Прогон 2, \% \\
+\midrule
+\texttt{0x2c6b1} & \texttt{movups xmm2,[r14+0x20]} & 43 & 8{,}11 & 5{,}61 \\
+\texttt{0x28d03} & \texttt{mov r10,[rax+r9]} & 31 & 5{,}85 & 5{,}61 \\
+\texttt{0x28d43} & \texttt{mov r14,[rax+r8+0x8]} & 28 & 5{,}28 & 7{,}48 \\
+\texttt{0x2c669} & \texttt{mov rax,[rdx+0x60]} & 27 & 5{,}09 & 4{,}67 \\
+\texttt{0x2c6ac} & \texttt{movups xmm1,[r14+0x10]} & 24 & 4{,}53 & 2{,}80 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Обе 16-байтовые загрузки данных ценового уровня, \texttt{0x2c6b1}
+и \texttt{0x2c6ac}, снова вошли в первую пятёрку. Для сопоставления
+с живыми экземплярами \texttt{LevelNode} в первую очередь проверим
+виртуальные адреса этих загрузок. 
+
+После того, как мы узнали конкретные инструкции, которые вызываются часто,
+необходимо связать адреса из сэмплов с живыми полями, чтобы понять, какие из них
+затрагивает чтение.
+
+\paragraph{Сопоставление адресов с объектами}
+Мы рассматриваем сейчас две инструкции:
+\begin{verbatim}
+0x2c6ac movups xmm1, [r14+0x10]
+0x2c6b1 movups xmm2, [r14+0x20]
+\end{verbatim}
+
+Эта инструкция копирует 16 байт данных между XMM-регистром и оперативной памятью, не требуя 
+выравнивания адреса в памяти по 16-байтовой границе.
+
+Для того, чтобы понять строки C++, которые порождают этот код, используем addr2line. 
+
+\begin{verbatim}
+addr2line -a -f -C -i -e "$benchmark" 0x2c6ac 0x2c6b1
+0x000000000002c6ac
+CppTrader::Matching::OrderBook::DeleteOrder(CppTrader::Matching::OrderNode*)
+/home/oleg/diploma/ShipMEM/CppTrader/source/trader/matching/order_book.cpp:207
+0x000000000002c6b1
+CppTrader::Matching::OrderBook::DeleteOrder(CppTrader::Matching::OrderNode*)
+/home/oleg/diploma/ShipMEM/CppTrader/source/trader/matching/order_book.cpp:207
+\end{verbatim}
+
+Как можно увидеть, обе инструкции обращаются к строке:
+\begin{verbatim}
+Level level(*level_ptr);
+\end{verbatim}
+
+Теперь я собираюсь сделать следующий план:
+\begin{itemize}
+    \item Понять, откуда берется r14, ведь обе операции работают с ним
+    \item Понять, какие поля покрывает каждая инструкция
+\end{itemize}
+
+Для того, чтобы это узнать, я дизассемблировал функцию DeleteOrder и отследил,
+откуда берется r14:
+\begin{lstlisting}
+nm -nC "$benchmark" | rg 'OrderBook::DeleteOrder\('
+
+objdump -d -C -M intel \
+    --start-address=0x2c620 --stop-address=0x2c6b6 \
+    "$benchmark"
+
+~/d/ShipMEM main  objdump -d -C -M intel \
+                           --start-address=0x2c620 --stop-address=0x2c6b6 \
+                           "$benchmark" | grep r14
+2c622:	41 56                	push   r14
+2c62f:	4c 8b 72 70          	mov    r14,QWORD PTR [rdx+0x70]
+2c641:	49 29 46 10          	sub    QWORD PTR [r14+0x10],rax
+2c64f:	49 29 4e 18          	sub    QWORD PTR [r14+0x18],rcx
+2c662:	49 29 46 20          	sub    QWORD PTR [r14+0x20],rax
+2c689:	49 89 4e 60          	mov    QWORD PTR [r14+0x60],rcx
+2c696:	49 89 46 58          	mov    QWORD PTR [r14+0x58],rax
+2c6a0:	49 ff 4e 50          	dec    QWORD PTR [r14+0x50]
+2c6a4:	49 ff 4e 28          	dec    QWORD PTR [r14+0x28]
+2c6a8:	41 0f 10 06          	movups xmm0,XMMWORD PTR [r14]
+2c6ac:	41 0f 10 4e 10       	movups xmm1,XMMWORD PTR [r14+0x10]
+2c6b1:	41 0f 10 56 20       	movups xmm2,XMMWORD PTR [r14+0x20]
+\end{lstlisting}
+
+Таким образом мы узнали, что по инструкции 2c62f загружается r14, которая
+относится к:
+\begin{verbatim}
+    LevelNode* level_ptr = order_ptr->Level;
+\end{verbatim}
+
+Это указатель на OrderNode. Для понимания, что за смещение 0x70 можно посмотреть
+смещения с помощью gdb:
+\begin{verbatim}
+gdb -nx -batch \
+                              -ex 'ptype /xo CppTrader::Matching::OrderNode' \
+                              "$benchmark"
+
+/* offset      |    size */  type = struct CppTrader::Matching::OrderNode : 
+                             public CppTrader::Matching::Order, public 
+                             CppCommon::List<CppTrader::Matching::OrderNode>::Node {
+
+/* 0x0070      |  0x0008 */    CppTrader::Matching::LevelNode *Level;
+
+                               /* total size (bytes):  120 */
+                             }
+\end{verbatim}
+
+Таким образом по указателю r14 находится указатель на \textbf{LevelNode*}.
+\begin{verbatim}
+gdb -nx -batch \
+    -ex 'p/x (CppTrader::Matching::Level*)(CppTrader::Matching::LevelNode*)0x1000' \
+    -ex 'ptype /xo CppTrader::Matching::Level' \
+    "$benchmark"
+
+
+$1 = 0x1000
+/* offset      |    size */  type = struct CppTrader::Matching::Level {
+/* 0x0000      |  0x0001 */    CppTrader::Matching::LevelType Type;
+/* XXX  7-byte hole      */
+/* 0x0008      |  0x0008 */    uint64_t Price;
+/* 0x0010      |  0x0008 */    uint64_t TotalVolume;
+/* 0x0018      |  0x0008 */    uint64_t HiddenVolume;
+/* 0x0020      |  0x0008 */    uint64_t VisibleVolume;
+/* 0x0028      |  0x0008 */    size_t Orders;
+
+                               /* total size (bytes):   48 */
+                             }
+\end{verbatim}
+
+Мы рассматривали инструкции movups из [r14+0x10] и [r14+0x20].
+По итогу мы читаем поля:
+
+\begin{center}
+\small
+\begin{tabular}{lrr}
+\toprule
+Поле & Первый байт & Последний байт \\
+\midrule
+\texttt{TotalVolume}   & \texttt{0x10} & \texttt{0x17} \\
+\texttt{HiddenVolume}  & \texttt{0x18} & \texttt{0x1f} \\
+\texttt{VisibleVolume} & \texttt{0x20} & \texttt{0x27} \\
+\texttt{Orders}        & \texttt{0x28} & \texttt{0x2f} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Честно хз, че дальше делать и зачем я потратил ~200-300 часов для получения этих результатов,
+потому что есть ощущение, что я делал всё это время что-то не то, но хорошо, что этот текст
+все равно никто не прочтет.
 
 \subsection{Отчет}
 
@@ -1928,6 +2206,14 @@ mkdir CppTrader/temp/clang-23.1.5/diag-isolated-cpu1-100
 taskset -c 0 perf mem -t load record -U \
     --user-callchains --call-graph dwarf --sample-cpu \
     -o "$profile" -- taskset -c 1 "$benchmark" < "$input"
+
+taskset -c 0 perf mem -t load record -U --ldlat 30 -F 12000 \
+    --user-callchains --call-graph dwarf --sample-cpu \
+    -o "$profile_12000" -- taskset -c 1 "$benchmark" < "$input"
+
+taskset -c 0 perf mem -t load record -U --ldlat 30 -F 20000 \
+    --user-callchains --call-graph dwarf --sample-cpu \
+    -o "$profile_20000" -- taskset -c 1 "$benchmark" < "$input"
 
 perf evlist -v -i "$profile"
 perf script --ns --show-lost-events -i "$profile" \
