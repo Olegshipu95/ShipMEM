@@ -45,6 +45,24 @@
   breakable            % Позволяет рамке разрываться между страницами
 }
 
+\lstdefinestyle{terminaloutput}{
+    basicstyle=\ttfamily\small,
+    backgroundcolor=\color{black!3},
+    columns=fullflexible,
+    breaklines=true,
+    breakindent=1.5em,
+    breakautoindent=false,
+    upquote=true,
+    numbers=none,
+    tabsize=4,
+    captionpos=t
+}
+\lstdefinestyle{terminalcommand}{
+    style=terminaloutput,
+    language=bash,
+    backgroundcolor=\color{black!7}
+}
+
 % Короткая пометка внутри абзаца.
 \newcommand{\term}[1]{\textbf{#1}}
 
@@ -1720,8 +1738,7 @@ perf mem позволяет узнать, какая машинная инстр
 происследовать чтение, а только потом запись.
 
 \paragraph{Снятие профиля чтений}
-Выполнено пять записей после прогрева файлового кэша. Команды записи и выгрузки приведены
-в приложении~\ref{app:cmd-mem-profile}.
+Выполнено пять записей после прогрева файлового кэша.
 
 Сэмплы были получены от события
 \texttt{cpu\_core/mem-loads}. 
@@ -1742,59 +1759,35 @@ perf mem позволяет узнать, какая машинная инстр
 40'000 срабатываний в секунду по формуле $\frac{40'000}{4'000}$ будет около 10 
 срабатываний на один сэмпл.
 
-\paragraph{Подробное описание снятия сэмплов}
+\paragraph{Запись и выгрузка сэмплов}
+В пробном запуске \texttt{perf mem} работает на CPU~0, а бенчмарк ---
+на CPU~1. \texttt{perf} сохраняет сэмплы со стеками DWARF в
+\path{loads.data}. Вывод бенчмарка и сообщения \texttt{perf}
+записываются в \path{benchmark.txt} и \path{record.txt}.
+Все три команды приведены в приложении~\ref{app:cmd-mem-profile}.
 
-Теперь получим результаты наших сэмплов.  
-\begin{verbatim}
-taskset -c 0 perf mem -t load record -U \
-     --user-callchains --call-graph dwarf --sample-cpu \
-     -o "$profile_dir/loads.data" \
-     -- taskset -c 1 "$benchmark" < "$itch" \
-     > "$profile_dir/benchmark.txt" \
-     2> "$profile_dir/record.txt"
-\end{verbatim}
+Первый вызов \texttt{perf script} сохраняет стеки в файле
+\texttt{samples-with-stacks.txt}. По стеку я отбираю чтения
+на пути \texttt{MarketManager::DeleteOrder}
+(рис.~\ref{fig:mem-samples-with-stacks}).
 
-Для этого прогоним perf mem c внешним
-процессом на CPU-0, чтобы читать параллельно наши сэмплы из кольцевого буфера.
-Сами данные мы сохраняем со стеком (--call-graph), чтобы отфильровать потом пути
-для DeleteOrder. Сами данные появятся в loads.data.
-
-Для получения стеков и адресов инструкций команда:
-
-\begin{verbatim}
-perf script --ns --show-lost-events -i "$profile_dir/loads.data" \
-    -F comm,pid,tid,cpu,time,event,ip,sym,dso,dsoff,addr,weight,data_src \
-    > "$profile_dir/samples-with-stacks.txt"
-\end{verbatim}
-
-Можно увидеть вывод на следующем скриншоте:
-
-\begin{figure}[h]
+\begin{figure}[htbp]
     \centering
     \includegraphics[width=0.8\textwidth]{./img/perf_script_mem.png}
-    \caption{first output of perf script}
+    \caption{Выгрузка сэмплов со стеками вызовов}
+    \label{fig:mem-samples-with-stacks}
 \end{figure}
 
-Благодаря этому выводу можно понять, на каком пути произошло чтение, чтобы
-удобно отфильровать.
+Второй вызов \texttt{perf script}, с ключом \texttt{-G}, сохраняет
+в \path{samples-flat.txt} по одной строке на сэмпл. В ней видны время,
+IP инструкции, виртуальный адрес данных и смещение инструкции в модуле
+(рис.~\ref{fig:mem-samples-flat}).
 
-Однако по этому логу неудобно понять IP самой загрузки, а также модуль, смещение
-и адрес прочитанных данных. Для этого нужна команда:
-
-\begin{verbatim}
-perf script -G --ns -i "$profile_dir/loads.data" \
-    -F cpu,time,event,ip,sym,dso,dsoff,addr \
-    > "$profile_dir/samples-flat.txt"
-\end{verbatim}
-
-Теперь одна строка содержит сведения о самой инструкции чтения. Поле dsoff видно
-как "исполняемый файл" + 0x... . На скриншоте можно увидеть
-\textbf{cpptrader-performance-market\_manager+0x2c6ac}
-
-\begin{figure}[h]
+\begin{figure}[htbp]
     \centering
     \includegraphics[width=0.8\textwidth]{./img/perf-sample-flat.png}
-    \caption{second output of perf script}
+    \caption{Выгрузка без стеков с адресами инструкции и данных}
+    \label{fig:mem-samples-flat}
 \end{figure}
 
 После я написал python скрипты, которые ищут \textbf{MarketManager::DeleteOrder}
@@ -1826,11 +1819,13 @@ objdump -d -M intel "$benchmark" | rg -C 4 "^[[:space:]]*$offset:"
 \end{tabular}
 \end{center}
 
-Путь удаления определялся по наличию \texttt{MarketManager::DeleteOrder}
-в стеке. На него пришлось 32,1\% сэмплов выбранного события. Сэмплы сгруппированы 
-по модулю и смещению
-IP. В таблице приведены все инструкции с шестью и более сэмплами
-на этом пути. Доли вычислены от 141 сэмпла пути.
+Я отобрал сэмплы с \texttt{MarketManager::DeleteOrder} в стеке.
+Для лимитной заявки эта функция
+вызывает \texttt{OrderBook::DeleteOrder}, поэтому в выборку попали
+и обращения при поиске заявки в хеш-таблице, и обращения при изменении
+ценового уровня. На этот путь пришлось 141 из 439 сэмплов (32,1\%).
+Доли в таблице рассчитаны от 141 сэмпла. Строки сгруппированы по модулю
+и смещению инструкции, показаны инструкции с шестью и более сэмплами.
 
 \begin{center}
 \small
@@ -1878,9 +1873,8 @@ IP. В таблице приведены все инструкции с шест
 \end{center}
 
 
-Выборка \texttt{MarketManager::DeleteOrder} выросла
-со 141 до 335 сэмплов, а её доля среди учтённых
-чтений составила 26{,}3\%. Ниже приведены пять ведущих инструкций
+Число сэмплов на пути удаления выросло со 141 до 335.
+Их доля среди учтённых чтений составила 26{,}3\%. Ниже приведены пять ведущих инструкций
 по числу сэмплов на этом пути. Все пять встретились в каждом прогоне.
 
 \begin{center}
@@ -1936,121 +1930,87 @@ IP. В таблице приведены все инструкции с шест
 \end{tabular}
 \end{center}
 
-Обе 16-байтовые загрузки данных ценового уровня, \texttt{0x2c6b1}
-и \texttt{0x2c6ac}, снова вошли в первую пятёрку. Для сопоставления
-с живыми экземплярами \texttt{LevelNode} в первую очередь проверим
-виртуальные адреса этих загрузок. 
-
-После того, как мы узнали конкретные инструкции, которые вызываются часто,
-необходимо связать адреса из сэмплов с живыми полями, чтобы понять, какие из них
-затрагивает чтение.
+Две 16-байтовые загрузки из \texttt{OrderBook::DeleteOrder}
+снова вошли в первую пятёрку. Это инструкции \texttt{0x2c6ac}
+и \texttt{0x2c6b1}, которые читают данные ценового уровня.
+Их я выбрал для сопоставления с полями \texttt{LevelNode}.
 
 \paragraph{Сопоставление адресов с объектами}
-Мы рассматриваем сейчас две инструкции:
-\begin{verbatim}
-0x2c6ac movups xmm1, [r14+0x10]
-0x2c6b1 movups xmm2, [r14+0x20]
-\end{verbatim}
+В профиле выделяются две инструкции \texttt{movups}. Каждая читает
+16 байт по адресу, вычисленному из \texttt{r14} и смещения.
 
-Эта инструкция копирует 16 байт данных между XMM-регистром и оперативной памятью, не требуя 
-выравнивания адреса в памяти по 16-байтовой границе.
-
-Для того, чтобы понять строки C++, которые порождают этот код, используем addr2line. 
-
-\begin{verbatim}
-addr2line -a -f -C -i -e "$benchmark" 0x2c6ac 0x2c6b1
-0x000000000002c6ac
-CppTrader::Matching::OrderBook::DeleteOrder(CppTrader::Matching::OrderNode*)
-/home/oleg/diploma/ShipMEM/CppTrader/source/trader/matching/order_book.cpp:207
-0x000000000002c6b1
-CppTrader::Matching::OrderBook::DeleteOrder(CppTrader::Matching::OrderNode*)
-/home/oleg/diploma/ShipMEM/CppTrader/source/trader/matching/order_book.cpp:207
-\end{verbatim}
-
-Как можно увидеть, обе инструкции обращаются к строке:
-\begin{verbatim}
-Level level(*level_ptr);
-\end{verbatim}
-
-Теперь я собираюсь сделать следующий план:
-\begin{itemize}
-    \item Понять, откуда берется r14, ведь обе операции работают с ним
-    \item Понять, какие поля покрывает каждая инструкция
-\end{itemize}
-
-Для того, чтобы это узнать, я дизассемблировал функцию DeleteOrder и отследил,
-откуда берется r14:
-\begin{lstlisting}
-nm -nC "$benchmark" | rg 'OrderBook::DeleteOrder\('
-
-objdump -d -C -M intel \
-    --start-address=0x2c620 --stop-address=0x2c6b6 \
-    "$benchmark"
-
-~/d/ShipMEM main  objdump -d -C -M intel \
-                           --start-address=0x2c620 --stop-address=0x2c6b6 \
-                           "$benchmark" | grep r14
-2c622:	41 56                	push   r14
-2c62f:	4c 8b 72 70          	mov    r14,QWORD PTR [rdx+0x70]
-2c641:	49 29 46 10          	sub    QWORD PTR [r14+0x10],rax
-2c64f:	49 29 4e 18          	sub    QWORD PTR [r14+0x18],rcx
-2c662:	49 29 46 20          	sub    QWORD PTR [r14+0x20],rax
-2c689:	49 89 4e 60          	mov    QWORD PTR [r14+0x60],rcx
-2c696:	49 89 46 58          	mov    QWORD PTR [r14+0x58],rax
-2c6a0:	49 ff 4e 50          	dec    QWORD PTR [r14+0x50]
-2c6a4:	49 ff 4e 28          	dec    QWORD PTR [r14+0x28]
-2c6a8:	41 0f 10 06          	movups xmm0,XMMWORD PTR [r14]
-2c6ac:	41 0f 10 4e 10       	movups xmm1,XMMWORD PTR [r14+0x10]
-2c6b1:	41 0f 10 56 20       	movups xmm2,XMMWORD PTR [r14+0x20]
+\begin{lstlisting}[style=terminaloutput]
+0x2c6ac  movups xmm1, [r14+0x10]
+0x2c6b1  movups xmm2, [r14+0x20]
 \end{lstlisting}
 
-Таким образом мы узнали, что по инструкции 2c62f загружается r14, которая
-относится к:
-\begin{verbatim}
-    LevelNode* level_ptr = order_ptr->Level;
-\end{verbatim}
+С помощью \texttt{addr2line} я получил строку исходника для каждого
+адреса. Ключ \texttt{-s} сокращает путь до имени файла.
 
-Это указатель на OrderNode. Для понимания, что за смещение 0x70 можно посмотреть
-смещения с помощью gdb:
-\begin{verbatim}
-gdb -nx -batch \
-                              -ex 'ptype /xo CppTrader::Matching::OrderNode' \
-                              "$benchmark"
+\begin{lstlisting}[style=terminalcommand,title={Команда \texttt{addr2line}}]
+addr2line -a -s -e "$benchmark" 0x2c6ac 0x2c6b1
+\end{lstlisting}
+\begin{lstlisting}[style=terminaloutput,title={Вывод \texttt{addr2line}}]
+0x000000000002c6ac
+order_book.cpp:207
+0x000000000002c6b1
+order_book.cpp:207
+\end{lstlisting}
 
-/* offset      |    size */  type = struct CppTrader::Matching::OrderNode : 
-                             public CppTrader::Matching::Order, public 
-                             CppCommon::List<CppTrader::Matching::OrderNode>::Node {
+Обе инструкции соответствуют строке \lstinline!Level level(*level_ptr)!.
+В таблице символов \texttt{OrderBook::DeleteOrder} начинается по адресу
+\texttt{0x2c620}. Я дизассемблировал функцию от этого адреса до конца
+копирования и отобрал строки с \texttt{r14}. Команды приведены
+в приложении~\ref{app:cmd-object-offsets}.
 
-/* 0x0070      |  0x0008 */    CppTrader::Matching::LevelNode *Level;
+\begin{lstlisting}[style=terminaloutput,title={Строки дизассемблирования с \texttt{r14}}]
+2c622: push   r14
+2c62f: mov    r14,QWORD PTR [rdx+0x70]
+2c641: sub    QWORD PTR [r14+0x10],rax
+2c64f: sub    QWORD PTR [r14+0x18],rcx
+2c662: sub    QWORD PTR [r14+0x20],rax
+2c689: mov    QWORD PTR [r14+0x60],rcx
+2c696: mov    QWORD PTR [r14+0x58],rax
+2c6a0: dec    QWORD PTR [r14+0x50]
+2c6a4: dec    QWORD PTR [r14+0x28]
+2c6a8: movups xmm0,XMMWORD PTR [r14]
+2c6ac: movups xmm1,XMMWORD PTR [r14+0x10]
+2c6b1: movups xmm2,XMMWORD PTR [r14+0x20]
+\end{lstlisting}
 
-                               /* total size (bytes):  120 */
-                             }
-\end{verbatim}
+В инструкции по адресу \texttt{0x2c62f} регистр \texttt{rdx} содержит
+адрес \texttt{OrderNode}. Из поля по смещению \texttt{0x70} в
+\texttt{r14} загружается указатель на ценовой уровень. В исходнике
+ему соответствует поле \lstinline!order_ptr->Level!. Его смещение
+и размер \texttt{OrderNode} проверены в GDB.
 
-Таким образом по указателю r14 находится указатель на \textbf{LevelNode*}.
-\begin{verbatim}
-gdb -nx -batch \
-    -ex 'p/x (CppTrader::Matching::Level*)(CppTrader::Matching::LevelNode*)0x1000' \
-    -ex 'ptype /xo CppTrader::Matching::Level' \
-    "$benchmark"
+\begin{lstlisting}[style=terminaloutput,title={Раскладка \texttt{OrderNode} по данным GDB}]
+/* offset | size   */
+/* 0x0070 | 0x0008 */ CppTrader::Matching::LevelNode *Level;
+/* total size (bytes): 120 */
+\end{lstlisting}
 
+Чтобы проверить положение базовой части \texttt{Level}, я привёл
+условный указатель \texttt{LevelNode*} со значением \texttt{0x1000}
+к \texttt{Level*}. GDB вернул то же значение, поэтому смещения полей
+\texttt{Level} можно отсчитывать от начала \texttt{LevelNode}.
 
+\begin{lstlisting}[style=terminaloutput,title={Результат приведения указателя и раскладка \texttt{Level}}]
 $1 = 0x1000
-/* offset      |    size */  type = struct CppTrader::Matching::Level {
-/* 0x0000      |  0x0001 */    CppTrader::Matching::LevelType Type;
-/* XXX  7-byte hole      */
-/* 0x0008      |  0x0008 */    uint64_t Price;
-/* 0x0010      |  0x0008 */    uint64_t TotalVolume;
-/* 0x0018      |  0x0008 */    uint64_t HiddenVolume;
-/* 0x0020      |  0x0008 */    uint64_t VisibleVolume;
-/* 0x0028      |  0x0008 */    size_t Orders;
 
-                               /* total size (bytes):   48 */
-                             }
-\end{verbatim}
+/* offset | size   */
+/* 0x0000 | 0x0001 */ CppTrader::Matching::LevelType Type;
+/* XXX 7-byte hole */
+/* 0x0008 | 0x0008 */ uint64_t Price;
+/* 0x0010 | 0x0008 */ uint64_t TotalVolume;
+/* 0x0018 | 0x0008 */ uint64_t HiddenVolume;
+/* 0x0020 | 0x0008 */ uint64_t VisibleVolume;
+/* 0x0028 | 0x0008 */ size_t Orders;
+/* total size (bytes): 48 */
+\end{lstlisting}
 
-Мы рассматривали инструкции movups из [r14+0x10] и [r14+0x20].
-По итогу мы читаем поля:
+Загрузка с \texttt{[r14+0x10]} читает первые два поля из таблицы,
+а загрузка с \texttt{[r14+0x20]} --- последние два.
 
 \begin{center}
 \small
@@ -2067,7 +2027,7 @@ $1 = 0x1000
 \end{center}
 
 
-\subsubsection{Итог прошлой главы и следующие шаги}
+\subsubsection{Итог прошлой главы}
 
 \paragraph{Напоминание, зачем это всё}
 Подвечу итоговую цель, зачем это всё было сделано:
@@ -2083,10 +2043,9 @@ $1 = 0x1000
 \end{enumerate}
 
 \paragraph{Что мы сейчас имеем}
-Краткое резюме того, что было достигнуто. 
 
 Для начала мы сняли CPU профиль, чтобы
-осознать, что в функции MarketManager::DeleteOrder тратится значительная часть
+осознать, что в функции \textbf{DeleteOrder} тратится значительная часть
 выполнения бенчмарка. После этого необходимо было понять, какие инструкции чтения в
 этой функции выполняются дольше всего, чтобы можно было судить о неэффективной
 работе кэшей. Когда мы выделили 2 инструкции movups, то мы нашли, к какому
@@ -2111,8 +2070,11 @@ $1 = 0x1000
 В обоих случаях данные читаются подряд. Разница возникает из-за положения диапазона 
 относительно границы линии.
 
-По адресам чтений из шести профилей с целевой частотой
-20\,000 сэмплов/с восстановлены адреса начала узлов с помощью скрипта. Для двух исследуемых
+
+\subsubsection{Анализ DeleteOrder}
+По адресам чтений из шести профилей восстановлены адреса начала узлов с 
+помощью скрипта. 
+Для двух исследуемых
 инструкций из адреса чтения вычиталось соответственно \texttt{0x10}
 или \texttt{0x20}. Число затронутых кэш-линий определялось для всего
 48-байтового диапазона копирования, включая третью загрузку
@@ -2135,14 +2097,15 @@ $\mathrm{base} \bmod 64$ & Сэмплы & Кэш-линии на копиров�
 В 34 из 79 сэмплов весь диапазон помещался в одной линии, в остальных
 45 случаях (57{,}0\%) он пересекал границу. 
 
-Перед копированием \texttt{OrderBook::DeleteOrder} обновляет объёмы
-и число заявок уровня. Инструкции \texttt{sub} по смещениям
-\texttt{0x10}, \texttt{0x18}, \texttt{0x20} и \texttt{dec} по смещению
-\texttt{0x28} читают и записывают поля внутри первых 48 байт.
-Кроме того, \texttt{dec [r14+0x50]} читает и записывает восьмибайтовый
-счётчик списка заявок. При удалении из списка возможны записи по
-смещениям \texttt{0x58} и \texttt{0x60}. Какие из них выполняются,
-зависит от положения заявки в списке.
+Копирование читает первые 48 байт \texttt{LevelNode}. При удалении
+заявки функция также читает и обновляет счётчик списка. Этот счётчик
+расположен дальше в узле. 
+
+При удалении
+первой заявки обновляется указатель на начало, при удалении последней
+- указатель на конец. Если заявка единственная, обновляются оба.
+При остатке 32 указатель на начало лежит во второй линии, а указатель
+на конец --- в третьей. Поэтому в этой строке указаны 2 или 3 линии.
 
 В таблице посчитано число различных 64-байтовых кэш-линий самого
 \texttt{LevelNode}, затрагиваемых этими обращениями.
@@ -2151,7 +2114,8 @@ $\mathrm{base} \bmod 64$ & Сэмплы & Кэш-линии на копиров�
 \small
 \begin{tabular}{rrrr}
 \toprule
-$\mathrm{base} \bmod 64$ & Копирование & Со счётчиком & С записями в список \\
+$\mathrm{base} \bmod 64$ & Копирование & Со счётчиком & С обновлением указателей
+списка \\
 \midrule
 0  & 1 & 2 & 2 \\
 16 & 1 & 2 & 2 \\
@@ -2164,29 +2128,233 @@ $\mathrm{base} \bmod 64$ & Копирование & Со счётчиком & С
 При остатке 32 счётчик находится во второй линии, уже затронутой
 копированием. Третья линия появляется при записи по смещению
 \texttt{0x60}. Если разместить узел на границе кэш-линии, первые
-48 байт займут одну линию, а счётчик и поля списка --- вторую.
+48 байт займут одну линию, а счётчик и поля списка - вторую.
 Следовательно, выравнивание может сократить число линий с трёх до двух
 на части выполнений. На пути, который уже затрагивает две линии,
 выравнивание изменит распределение обращений между ними.
 
-После копирования функция проверяет, опустел ли уровень. Если уровень
-остаётся в стакане, при формировании результата те же 48 байт снова
-читаются через \texttt{rcx}, куда был скопирован указатель из
-\texttt{r14}. Если уровень опустел, вызывается \texttt{DeleteLevel},
-а результат формируется из сохранённой копии на стеке. Обращения внутри
-\texttt{DeleteLevel}, к соседним заявкам и к стеку в таблицу не входят.
+Осталось проверить, в какой доле операций выравнивание убирает
+одну линию и отражается ли это на времени работы бенчмарка.
 
-В следующем эксперименте для каждого удаления нужно подсчитать
-$\mathrm{base} \bmod 64$, отметить записи в список и выделить случаи
-удаления самого уровня. Это позволит оценить, для какой доли операций
-выравнивание уменьшит число затронутых линий. При проверке изменения
-потребуется также учесть, как выравнивание влияет на размер слота
-и плотность размещения узлов в пуле. Эффект на производительность
-следует измерить по циклам на обновление после проверки корректности.
-Для переноса такого преобразования в LLVM потребуется установить,
-какие гарантии о раскладке и выравнивании может получить компилятор.
+\paragraph{Проверка размещения LevelNode}
 
-\paragraph{Анализ выводов}
+\textbf{Изменение выделения памяти.}
+Обычный вызов \texttt{\_level\_pool.Create} использует выравнивание пула
+по умолчанию. 
+
+В самом коде я добавил вариант, в котором
+\texttt{CreateLevelNode} запрашивает у того же менеджера памяти адрес,
+кратный 64.
+
+\begin{lstlisting}[style=terminaloutput]
+void* memory = _manager._level_memory_manager.malloc(sizeof(LevelNode), 64);
+return memory ? new (memory) LevelNode(type, price) : nullptr;
+\end{lstlisting}
+
+Вызов \lstinline!new (memory)! создаёт объект по уже выделенному адресу.
+
+\textbf{Проверка адресов.}
+В диагностической сборке я записывал адрес каждого созданного уровня.
+Программа проверяла \lstinline!reinterpret_cast<uintptr_t>(level) % 64!
+и завершалась при ненулевом остатке. Все 30\,688 адресов оказались кратны 64.
+
+По адресам узлов и выполненным ветвям я посчитал различные кэш-линии,
+которые затрагивают прямые обращения к одному уровню. Выравнивание
+сокращало это число с трёх до двух в 36\% удалений и 44\% добавлений.
+
+\textbf{Замеры производительности.}
+Исходная и выровненная сборки прошли штатные тесты и дали одинаковые
+снимки стаканов в семи контрольных точках.
+
+Таблица показывает медианы процентных изменений внутри пар.
+
+\begin{center}
+\small
+\begin{tabular}{lrr}
+\toprule
+Метрика & Серия 1 & Серия 2 \\
+\midrule
+Циклы на обновление & $+0{,}01\%$ & $-0{,}04\%$ \\
+Обходы dTLB на обновление & $+6{,}24\%$ & $+6{,}56\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Выравнивание сократило число линий в модели. По циклам эффект оказался
+близок к нулю, а обходы dTLB участились в обеих сериях. На этом входе
+оснований переносить выравнивание \texttt{LevelNode} в LLVM не появилось.
+Диагностика и команды приведены в приложении~\ref{app:cmd-level-layout}.
+
+\paragraph{Перестановка и разделение полей OrderNode}
+Ну ок, прошлый эксперимент по факту ничего не дал. Тогда стоит поменять вектор
+от "Размещения объектов" в сторону "splitting и reordering".
+
+Уровень LevelNode объединяет заявки одной стороны и цены.
+Каждую заявку в его очереди представляет отдельный OrderNode.
+Из такого узла можно перейти к соседним заявкам или обратно к уровню.
+
+\textbf{Из чего состоит узел.}
+Первые 96 байт исходного OrderNode занимает базовый объект
+Order. В нём хранятся идентификатор, тип, сторона, цена и количества
+по заявке. Дальше идут два указателя очереди (next
+и prev) и указатель Level на ценовой уровень.
+
+В таблице приведены смещения от начала узла в исходном
+бинарнике и в сборке с перестановкой.
+
+\begin{center}
+\small
+\begin{tabular}{lrr}
+\toprule
+Поля & Исходные смещения & После перестановки \\
+\midrule
+\texttt{Id}, \texttt{SymbolId}, \texttt{Type} & 0, 8, 12 & 56, 64, 68 \\
+\texttt{Side}, \texttt{Price} & 13, 16 & 69, 72 \\
+\texttt{StopPrice}, \texttt{Quantity}, \texttt{ExecutedQuantity}
+    & 24, 32, 40 & 0, 8, 16 \\
+\texttt{LeavesQuantity}, \texttt{MaxVisibleQuantity} & 48, 64 & 80, 88 \\
+\texttt{TimeInForce}, \texttt{Slippage} & 56, 72 & 48, 24 \\
+\texttt{TrailingDistance}, \texttt{TrailingStep} & 80, 88 & 32, 40 \\
+\texttt{next}, \texttt{prev} & 96, 104 & 96, 104 \\
+\texttt{Level} & 112 & 112 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Перестановка.}
+Как я выбрал перестановку. Поводом стали LeavesQuantity и MaxVisibleQuantity. Стакан читает
+оба поля при пересчёте объёма заявки. В исходной раскладке их смещения — 48 и 64 байта,
+поэтому в зависимости от адреса узла они могут лежать в разных кэш-линиях. 
+Я проверил две идеи:
+\begin{enumerate}
+    \item Сблизить только эти два поля. В модели я поменял местами MaxVisibleQuantity и 
+        ExecutedQuantity. Число линий для всей операции осталось прежним: она ещё 
+        обращалась к стороне заявки, указателям очереди next и prev и указателю на 
+        ценовой уровень Level.
+    \item Собрать поля, которые используются за одну операцию. Я перенёс Side, Price,
+        LeavesQuantity и MaxVisibleQuantity в конец базового Order. Сразу после них в 
+        OrderNode уже лежат next, prev и Level. Так часто используемые поля и указатели 
+        оказались в одном компактном диапазоне. Этот вариант я собрал и измерил.
+\end{enumerate}
+
+В испытанной сборке я перенёс сторону, цену и оба поля количества
+к концу \texttt{Order}, вплотную к указателям очереди. Например, если
+узел начинается на 16 байт позже границы линии, в исходной раскладке
+сторона лежит в первой линии, остаток --- во второй, а указатель
+на уровень --- в третьей. После перестановки сторона и остаток
+лежат во второй, указатель остаётся в третьей. По адресам из
+диагностического журнала модель дала в среднем 1,75 линии вместо 2,75
+и для добавления, и для удаления. Подсчёт относится к прямым чтениям
+и записям в самом узле заявки.
+
+\textbf{Разделение.}
+В исходной раскладке последние 16 байт объекта \texttt{Order} занимают
+\texttt{TrailingDistance} и \texttt{TrailingStep}. Они задают расстояние
+до рынка и минимальный шаг корректировки скользящей стоп-цены.
+Все 58\,915 заявок на исходном входе были лимитными, и оба параметра
+у них равнялись нулю.
+
+В отдельной сборке с исходным порядком остальных полей я заменил эти
+16 байт одним восьмибайтовым указателем. Если оба параметра нулевые,
+указатель пуст. Если хотя бы один параметр ненулевой, оба значения
+хранятся в выделенном для них объекте. Размер \texttt{Order}
+уменьшился с 96 до 88 байт, а размер всего \texttt{OrderNode} ---
+со 120 до 112 байт. При 56\,244 живых заявках байты их узлов покрывали
+1820 вместо 2039 виртуальных страниц по 4~КиБ.
+
+Все три сборки, включая исходную, прошли штатные тесты и дали одинаковое
+состояние стаканов в семи контрольных точках. На полном \texttt{sample.itch}
+я провёл две серии по 102 тройки запусков, меняя порядок сборок.
+В таблице приведены медианы изменений относительно исходной сборки
+из той же тройки.
+
+\begin{center}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+& \multicolumn{2}{c}{Перестановка} & \multicolumn{2}{c}{Разделение} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Метрика & Серия 1 & Серия 2 & Серия 1 & Серия 2 \\
+\midrule
+Циклы на обновление & $-0{,}29\%$ & $-0{,}08\%$ & $-0{,}53\%$ & $-0{,}82\%$ \\
+Загрузки с промахом L3 на обновление & $-13{,}80\%$ & $-12{,}50\%$ & $-9{,}50\%$ & $-7{,}97\%$ \\
+Обходы dTLB на обновление & $+7{,}13\%$ & $+7{,}33\%$ & $-5{,}42\%$ & $-5{,}98\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+После перестановки промахов L3 стало меньше, а обходов dTLB больше.
+Выигрыш по циклам остался мал. После разделения сократилось и число
+обходов dTLB, а медианное снижение циклов составило менее 1\%.
+Межквартильные интервалы изменения циклов включали ноль у обоих
+вариантов. Для следующего опыта я выбрал разделение и проверил,
+сохранится ли выигрыш, когда программе понадобятся вынесенные поля.
+Проверка профиля и команды приведены в приложении~\ref{app:cmd-order-layout}.
+
+\paragraph{Цена холодной части при разной доле trailing-заявок}
+Чтобы измерить стоимость холодной части, я изменил обработчик
+\texttt{sample.itch}. По идентификатору он определял тип новой заявки ---
+обычная лимитная или со скользящей стоп-ценой (trailing stop).
+Порядок сообщений, идентификаторы и число операций сохранились.
+На всех 12 смесях пик составил 56\,245 живых заявок. Автоматический
+мэтчинг был выключен. Исполнения задавались сообщениями из файла.
+
+Для каждой смеси я сравнил исходную и разделённую раскладки в двух
+сериях по 64 пары. Число уведомлений зависит от типа заявки, поэтому
+процентные изменения циклов на обновление рассчитаны отдельно для каждой
+смеси. Снимки обычных и стоп-стаканов совпали между сборками для каждой
+доли. В таблице приведены точки, которые показывают смену знака.
+
+\begin{center}
+\small
+\begin{tabular}{rcccc}
+\toprule
+& \multicolumn{2}{c}{Изменение циклов}
+& \multicolumn{2}{c}{Страницы заявок} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Доля trailing & Серия 1 & Серия 2 & Исходный & Разделённый \\
+\midrule
+$0{,}00\%$   & $-5{,}41\%$ & $-5{,}03\%$ & 2039 & 1819 \\
+$19{,}94\%$  & $-2{,}03\%$ & $-2{,}45\%$ & 2045 & 1923 \\
+$29{,}89\%$  & $-1{,}37\%$ & $-0{,}88\%$ & 2044 & 1971 \\
+$34{,}86\%$  & $+0{,}19\%$ & $-0{,}52\%$ & 2045 & 1993 \\
+$39{,}87\%$  & $-0{,}26\%$ & $+0{,}40\%$ & 2045 & 2017 \\
+$44{,}89\%$  & $+0{,}46\%$ & $+0{,}65\%$ & 2046 & 2038 \\
+$49{,}88\%$  & $+0{,}80\%$ & $+0{,}99\%$ & 2046 & 2062 \\
+$100{,}00\%$ & $+5{,}55\%$ & $+5{,}40\%$ & 2039 & 2272 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Около 30\% trailing-заявок выигрыш ещё наблюдался в обеих сериях.
+В районе 35--40\% знак менялся от серии к серии, а при 100\%
+разделённая сборка проиграла во всех 128 парах. Уже при 44,89\%
+обе медианы показывают небольшое замедление, хотя в контрольной точке
+байты живых заявок и их холодных частей вместе занимают меньше страниц.
+
+Диагностический счётчик объясняет одну из издержек прототипа.
+На каждую trailing-заявку приходятся три выделения холодной части:
+при создании заявки в обработчике, при её копировании в
+\texttt{AddStopOrder} и при создании узла пула. В эксперименте
+измерялся общий эффект раскладки и этих издержек. Кроме того, в
+контрольном сравнении при 0\% trailing прежний обработчик дал снижение
+циклов на 0,39\%, а обработчик смеси --- на 5,26\%. Поэтому граница
+выгодности относится к конкретному прототипу и сценарию.
+Полная сводка и команды приведены в приложении~\ref{app:cmd-trailing-mix}.
+
+\paragraph{Что следует из экспериментов для LLVM}
+Разделение \texttt{OrderNode} показало, что уменьшение горячего узла
+может сократить число занятых страниц и обходов dTLB. Его выгодность
+зависит от доли объектов с холодной частью и от того, сколько раз она
+выделяется и копируется. Оценивать преобразование следует по циклам на
+всём сценарии, поскольку число линий или страниц описывает лишь часть
+эффекта.
+
+Корректность автоматического преобразования требует отдельного анализа.
+Поля \texttt{Order} публичны, а обработчики получают ссылки на объект.
+Компилятору нужны гарантии о наблюдаемости раскладки и сохранении ABI.
+Для разделения также требуется сохранить семантику копирования, время
+жизни данных и поведение при отказе выделения памяти.
 
 \subsection{Отчет}
 
@@ -2321,26 +2489,176 @@ mkdir CppTrader/temp/clang-23.1.5/diag-isolated-cpu1-100
 
 \subsection{Запись и выгрузка профиля чтений}
 \label{app:cmd-mem-profile}
-\begin{lstlisting}
+
+Команды Bash выполняются из корня ShipMEM. Для каждого прогона
+создаётся свой каталог результатов.
+
+\begin{lstlisting}[style=terminalcommand,title={Подготовка путей и запись профиля чтений}]
+build_dir=CppTrader/temp/clang-23.1.5
+benchmark="$build_dir/cpptrader-performance-market_manager"
+itch=CppTrader/tools/itch/sample.itch
+profile_dir=$(mktemp -d "$build_dir/mem-profile.XXXXXX")
+
 taskset -c 0 perf mem -t load record -U \
     --user-callchains --call-graph dwarf --sample-cpu \
-    -o "$profile" -- taskset -c 1 "$benchmark" < "$input"
+    -o "$profile_dir/loads.data" \
+    -- taskset -c 1 "$benchmark" < "$itch" \
+    > "$profile_dir/benchmark.txt" \
+    2> "$profile_dir/record.txt"
+\end{lstlisting}
 
-taskset -c 0 perf mem -t load record -U --ldlat 30 -F 12000 \
-    --user-callchains --call-graph dwarf --sample-cpu \
-    -o "$profile_12000" -- taskset -c 1 "$benchmark" < "$input"
+Для серий с заданной частотой к команде записи после \texttt{-U}
+добавляются \texttt{--ldlat 30 -F 12000} или \texttt{--ldlat 30 -F 20000}.
 
-taskset -c 0 perf mem -t load record -U --ldlat 30 -F 20000 \
-    --user-callchains --call-graph dwarf --sample-cpu \
-    -o "$profile_20000" -- taskset -c 1 "$benchmark" < "$input"
+\begin{lstlisting}[style=terminalcommand,title={Выгрузка сэмплов со стеками}]
+perf script --ns --show-lost-events -i "$profile_dir/loads.data" \
+    -F comm,pid,tid,cpu,time,event,ip,sym,dso,dsoff,addr,weight,data_src \
+    > "$profile_dir/samples-with-stacks.txt"
+\end{lstlisting}
 
-perf evlist -v -i "$profile"
-perf script --ns --show-lost-events -i "$profile" \
-    -F comm,pid,tid,cpu,time,event,ip,sym,dso,dsoff,addr,weight,data_src
-perf script -G --ns -i "$profile" \
-    -F cpu,time,event,ip,sym,dso,dsoff,addr
-perf report --stdio --no-children -i "$profile"
+\begin{lstlisting}[style=terminalcommand,title={Выгрузка сэмплов без стеков}]
+perf script -G --ns -i "$profile_dir/loads.data" \
+    -F cpu,time,event,ip,sym,dso,dsoff,addr \
+    > "$profile_dir/samples-flat.txt"
+\end{lstlisting}
+
+\begin{lstlisting}[style=terminalcommand,title={Проверка события и просмотр отчёта}]
+perf evlist -v -i "$profile_dir/loads.data"
+perf report --stdio --no-children -i "$profile_dir/loads.data"
 objdump -d -M intel "$benchmark"
+\end{lstlisting}
+
+\subsection{Сопоставление инструкций с полями LevelNode}
+\label{app:cmd-object-offsets}
+
+Команды Bash выполняются из корня ShipMEM. Адреса относятся к бинарнику,
+по которому был снят профиль. Переменную \texttt{benchmark} можно также
+использовать в команде \texttt{addr2line} из основного текста.
+
+\begin{lstlisting}[style=terminalcommand,title={Поиск начала функции и дизассемблирование}]
+benchmark=CppTrader/temp/clang-23.1.5/cpptrader-performance-market_manager
+
+nm -nC "$benchmark" | rg 'OrderBook::DeleteOrder\('
+
+objdump -d -C -M intel --no-show-raw-insn \
+    --start-address=0x2c620 --stop-address=0x2c6b6 \
+    "$benchmark" | rg '\br14\b'
+\end{lstlisting}
+
+\begin{lstlisting}[style=terminalcommand,title={Смещение поля \texttt{Level} в \texttt{OrderNode}}]
+gdb -nx -batch \
+    -ex 'ptype /xo CppTrader::Matching::OrderNode' \
+    "$benchmark"
+\end{lstlisting}
+
+\begin{lstlisting}[style=terminalcommand,title={Положение и поля базовой части \texttt{Level}}]
+gdb -nx -batch \
+    -ex 'set $level_node = (CppTrader::Matching::LevelNode*)0x1000' \
+    -ex 'p/x (CppTrader::Matching::Level*)$level_node' \
+    -ex 'ptype /xo CppTrader::Matching::Level' \
+    "$benchmark"
+\end{lstlisting}
+
+\subsection{Диагностика и проверка выравнивания LevelNode}
+\label{app:cmd-level-layout}
+Команды Bash выполняются из корня ShipMEM. Скрипт применяет патч к копии
+CppTrader в \path{CppTrader/temp/level-layout/source}. В диагностической
+сборке адреса двух 16-байтовых загрузок сверялись с журналом жизни узлов
+по одной шкале \texttt{CLOCK\_MONOTONIC}. В пяти профилях с экземплярами
+\texttt{LevelNode} сопоставлены 2 из 2 сэмплов чтения
+\texttt{TotalVolume} и \texttt{HiddenVolume} и 13 из 13 сэмплов чтения
+\texttt{VisibleVolume} и \texttt{Orders}.
+
+Окно совместного использования полей в модели соответствовало одному
+вызову добавления или удаления заявки. Вес пары равен числу вызовов,
+в которых затронуты оба поля одного узла. Такой подсчёт опирается на
+идею метода \texttt{bbcache}.\footnote{Trishul M. Chilimbi, Bob Davidson,
+James R. Larus. \href{https://www.microsoft.com/en-us/research/publication/cache-conscious-structure-definition-2/}
+{Cache-Conscious Structure Definition}. PLDI, 1999.}
+
+\begin{lstlisting}
+bash scripts/9.Build_level_layout.sh trace trace-aligned \
+    baseline aligned checkpoints checkpoints-aligned
+work="$PWD/CppTrader/temp/level-layout"
+input="$PWD/CppTrader/tools/itch/sample.itch"
+for variant in trace trace-aligned; do
+    taskset -c 1 "$work/$variant/cpptrader-performance-market_manager" \
+        < "$input" > "$work/$variant.bench" 2> "$work/$variant.csv"
+    python3 scripts/level-layout/summarize.py trace "$work/$variant.csv"
+done
+
+binary="$work/trace/cpptrader-performance-market_manager"
+for n in 1 2 3 4 5; do
+    profile="$work/verify-period-$n"
+    taskset -c 0 perf mem -t load record -U --ldlat 5 -c 257 \
+        --clockid mono --sample-cpu -o "$profile.data" \
+        -- taskset -c 1 bash -c 'exec "$1" 2>"$2"' \
+        bash "$binary" "$profile.csv" < "$input" > "$profile.bench"
+    perf script -G --ns -i "$profile.data" \
+        -F cpu,time,event,ip,sym,dso,dsoff,addr > "$profile.flat"
+    python3 scripts/level-layout/summarize.py match "$profile.flat" \
+        "$profile.csv" 8b4f:10 8b53:20
+done
+
+bash scripts/9.Run_level_layout.sh "$work/paired-new-100"
+python3 scripts/level-layout/summarize.py measure "$work/paired-new-100"
+\end{lstlisting}
+
+\subsection{Проверка раскладки и разделения OrderNode}
+\label{app:cmd-order-layout}
+Из 2008 сэмплов исходного профиля чтений 27 пришлись на загрузки полей
+\texttt{LeavesQuantity} и \texttt{MaxVisibleQuantity} на пути добавления
+и 65 --- на пути удаления. В диагностических прогонах все 56 сэмплов
+выбранных инструкций совпали по адресу и времени с живыми экземплярами
+\texttt{OrderNode}.
+
+
+Команды выполняются из корня ShipMEM в Bash. Скрипт сборки создаёт новую
+рабочую копию и сохраняет бинарники каждого варианта до следующей
+пересборки. В скриптах находятся точные параметры CMake, команды прогрева,
+группы событий и порядок чередования. Для таблицы модели используются
+адреса заявок из ранее записанного журнала по ценовым уровням. В существующей
+серии вместо \path{order-layout-new} использован каталог \path{order-layout-01}.
+
+\begin{lstlisting}
+cd /home/oleg/diploma/ShipMEM
+work="$PWD/CppTrader/temp/order-layout-new"
+bash scripts/order-layout/build.sh "$work"
+bash scripts/order-layout/measure.sh "$work" "$work/measure-01"
+bash scripts/order-layout/profile.sh "$work" "$work/profile-01"
+python3 scripts/order-layout/analyze.py \
+    CppTrader/temp/clang-23.1.5/mem-profile-20000.Q0uxkm \
+    CppTrader/temp/level-layout/trace-buffered.csv \
+    "$work/profile-01" "$work/measure-01" > "$work/summary.txt"
+\end{lstlisting}
+
+\subsection{Измерение стоимости trailing-параметров}
+\label{app:cmd-trailing-mix}
+Команды Bash выполняются из корня ShipMEM. Скрипт сборки применяет патчи
+к отдельной копии CppTrader. Для каждого варианта сохраняются штатные
+результаты тестов. Доли выбраны хешированием идентификатора. Для trailing-заявок заданы
+расстояние 10 и шаг 5 в единицах цены. Число страниц посчитано после
+1\,250\,088 сообщений как число различных виртуальных страниц по 4~КиБ,
+пересекающих байты живых узлов или их холодных частей.
+Рабочий каталог проведённого эксперимента ---
+\path{CppTrader/temp/trailing-mix-01}. Файлы \path{grid-01/summary.txt},
+\path{refine-01/summary.txt} и \path{control-01/summary.txt} содержат полные
+сводки по всем смесям и контрольному сравнению.
+
+\begin{lstlisting}
+cd /home/oleg/diploma/ShipMEM
+work="$PWD/CppTrader/temp/trailing-mix-new"
+previous="$PWD/CppTrader/temp/order-layout-01"
+bash scripts/trailing-mix/build.sh "$work"
+bash scripts/trailing-mix/run.sh "$work" "$work/grid-01"
+bash scripts/trailing-mix/run.sh "$work" "$work/refine-01" 30 35 40 45
+bash scripts/trailing-mix/control.sh "$previous" "$work" "$work/control-01"
+for result in grid-01 refine-01; do
+    python3 scripts/trailing-mix/analyze.py "$work/$result" \
+        > "$work/$result/summary.txt"
+done
+python3 scripts/trailing-mix/analyze.py --control "$work/control-01" \
+    > "$work/control-01/summary.txt"
 \end{lstlisting}
 
 \end{document}
