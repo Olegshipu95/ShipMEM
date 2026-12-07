@@ -1,0 +1,9 @@
+--- a/performance/market_manager.cpp
++++ b/performance/market_manager.cpp
+@@ -128,2 +128,6 @@
+     std::cout << "checkpoint " << messages << '\n';
++    for (const auto& entry : market.orders())
++        std::cerr << "live " << messages << ' ' << entry.second->Id << ' '
++                  << static_cast<const void*>(entry.second) << ' ' << sizeof(*entry.second)
++                  << ' ' << unsigned(entry.second->Type) << '\n';
+     for (const auto* book : market.order_books())

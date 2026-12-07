@@ -1,0 +1,138 @@
+--- a/include/trader/matching/order.h
++++ b/include/trader/matching/order.h
+@@ -17,6 +17,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <limits>
++#include <memory>
+ 
+ namespace CppTrader {
+ namespace Matching {
+@@ -178,24 +179,38 @@
+     */
+     uint64_t Slippage;
+ 
+-    //! Order trailing distance to market
+-    /*!
+-        Positive value represents absolute distance from the market.
+-        Negative value represents percentage distance from the market
+-        with 0.01% precision (-1 means 0.01, -10000 means 100%).
+-
+-        Supported only for trailing stop orders!
+-    */
+-    int64_t TrailingDistance;
+-    //! Order trailing step
+-    /*!
+-        Positive value represents absolute step from the market.
+-        Negative value represents percentage step from the market
+-        with 0.01% precision (-1 means 0.01%, -10000 means 100%).
+-
+-        Supported only for trailing stop orders!
+-    */
+-    int64_t TrailingStep;
++    // Experimental closed-world representation of the trailing parameters.
++    struct TrailingParameters
++    {
++        struct Values { int64_t distance, step; };
++        std::unique_ptr<Values> values;
++
++        TrailingParameters() = default;
++        TrailingParameters(int64_t distance, int64_t step)
++        {
++            if (distance || step)
++                values = std::make_unique<Values>(Values{distance, step});
++        }
++        TrailingParameters(const TrailingParameters& other)
++        {
++            if (other.values)
++                values = std::make_unique<Values>(*other.values);
++        }
++        TrailingParameters& operator=(const TrailingParameters& other)
++        {
++            if (this != &other)
++            {
++                TrailingParameters copy(other);
++                values.swap(copy.values);
++            }
++            return *this;
++        }
++        TrailingParameters(TrailingParameters&&) noexcept = default;
++        TrailingParameters& operator=(TrailingParameters&&) noexcept = default;
++    };
++    TrailingParameters Trailing;
++    int64_t TrailingDistance() const noexcept { return Trailing.values ? Trailing.values->distance : 0; }
++    int64_t TrailingStep() const noexcept { return Trailing.values ? Trailing.values->step : 0; }
+ 
+     Order() noexcept = default;
+     Order(uint64_t id, uint32_t symbol, OrderType type, OrderSide side, uint64_t price, uint64_t stop_price, uint64_t quantity,
+--- a/include/trader/matching/order.inl
++++ b/include/trader/matching/order.inl
+@@ -94,8 +94,7 @@
+       TimeInForce(tif),
+       MaxVisibleQuantity(max_visible_quantity),
+       Slippage(slippage),
+-      TrailingDistance(trailing_distance),
+-      TrailingStep(trailing_step)
++      Trailing(trailing_distance, trailing_step)
+ {
+ }
+ 
+@@ -114,8 +113,8 @@
+         << "; " << order.TimeInForce;
+     if (order.IsTrailingStop() || order.IsTrailingStopLimit())
+     {
+-        stream << "; TrailingDistance=" << order.TrailingDistance;
+-        stream << "; TrailingStep=" << order.TrailingStep;
++        stream << "; TrailingDistance=" << order.TrailingDistance();
++        stream << "; TrailingStep=" << order.TrailingStep();
+     }
+     if (order.IsHidden() || order.IsIceberg())
+         stream << "; MaxVisibleQuantity=" << order.MaxVisibleQuantity;
+--- a/source/trader/matching/order.cpp
++++ b/source/trader/matching/order.cpp
+@@ -67,23 +67,23 @@
+     // Validate trailing order
+     if (IsTrailingStop() || IsTrailingStopLimit())
+     {
+-        assert((TrailingDistance != 0) && "Trailing stop order must have non zero distance to the market!");
+-        if (TrailingDistance == 0)
++        assert((TrailingDistance() != 0) && "Trailing stop order must have non zero distance to the market!");
++        if (TrailingDistance() == 0)
+             return ErrorCode::ORDER_PARAMETER_INVALID;
+ 
+-        if (TrailingDistance > 0)
++        if (TrailingDistance() > 0)
+         {
+-            assert(((TrailingStep >= 0) && (TrailingStep < TrailingDistance)) && "Trailing step must be less than trailing distance!");
+-            if ((TrailingStep < 0) || (TrailingStep >= TrailingDistance))
++            assert(((TrailingStep() >= 0) && (TrailingStep() < TrailingDistance())) && "Trailing step must be less than trailing distance!");
++            if ((TrailingStep() < 0) || (TrailingStep() >= TrailingDistance()))
+                 return ErrorCode::ORDER_PARAMETER_INVALID;
+         }
+         else
+         {
+-            assert(((TrailingDistance <= -1) && (TrailingDistance >= -1000)) && "Trailing percentage distance must be in the range [0.01, 100%] (from -1 down to -10000)!");
+-            if ((TrailingDistance > -1) || (TrailingDistance < -1000))
++            assert(((TrailingDistance() <= -1) && (TrailingDistance() >= -1000)) && "Trailing percentage distance must be in the range [0.01, 100%] (from -1 down to -10000)!");
++            if ((TrailingDistance() > -1) || (TrailingDistance() < -1000))
+                 return ErrorCode::ORDER_PARAMETER_INVALID;
+-            assert(((TrailingStep <= 0) && (TrailingStep > TrailingDistance)) && "Trailing step must be less than trailing distance!");
+-            if ((TrailingStep > 0) || (TrailingStep <= TrailingDistance))
++            assert(((TrailingStep() <= 0) && (TrailingStep() > TrailingDistance())) && "Trailing step must be less than trailing distance!");
++            if ((TrailingStep() > 0) || (TrailingStep() <= TrailingDistance()))
+                 return ErrorCode::ORDER_PARAMETER_INVALID;
+         }
+     }
+--- a/source/trader/matching/order_book.cpp
++++ b/source/trader/matching/order_book.cpp
+@@ -485,8 +485,8 @@
+ {
+     // Get the current market price
+     uint64_t market_price = order.IsBuy() ? GetMarketTrailingStopPriceAsk() : GetMarketTrailingStopPriceBid();
+-    int64_t trailing_distance = order.TrailingDistance;
+-    int64_t trailing_step = order.TrailingStep;
++    int64_t trailing_distance = order.TrailingDistance();
++    int64_t trailing_step = order.TrailingStep();
+ 
+     // Convert percentage trailing values into absolute ones
+     if (trailing_distance < 0)

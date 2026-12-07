@@ -1,0 +1,143 @@
+--- a/include/trader/matching/order.h
++++ b/include/trader/matching/order.h
+@@ -126,6 +126,44 @@
+ */
+ struct Order
+ {
++    //! Order stop price
++    uint64_t StopPrice;
++    //! Order quantity
++    uint64_t Quantity;
++    //! Order executed quantity
++    uint64_t ExecutedQuantity;
++    //! Market order slippage
++    /*!
++        Slippage is useful to protect market order from executions at prices
++        which are too far from the best price. If the slippage is provided
++        for market order its execution will be stopped when the price run
++        out of the market for the given slippage value. Zero slippage will
++        allow to execute market order only at the best price, non executed
++        part of the market order will be canceled.
++
++        Supported only for market and stop orders!
++    */
++    uint64_t Slippage;
++    //! Order trailing distance to market
++    /*!
++        Positive value represents absolute distance from the market.
++        Negative value represents percentage distance from the market
++        with 0.01% precision (-1 means 0.01, -10000 means 100%).
++
++        Supported only for trailing stop orders!
++    */
++    int64_t TrailingDistance;
++    //! Order trailing step
++    /*!
++        Positive value represents absolute step from the market.
++        Negative value represents percentage step from the market
++        with 0.01% precision (-1 means 0.01%, -10000 means 100%).
++
++        Supported only for trailing stop orders!
++    */
++    int64_t TrailingStep;
++    //! Time in Force
++    OrderTimeInForce TimeInForce;
+     //! Order Id
+     uint64_t Id;
+     //! Symbol Id
+@@ -136,19 +174,8 @@
+     OrderSide Side;
+     //! Order price
+     uint64_t Price;
+-    //! Order stop price
+-    uint64_t StopPrice;
+-
+-    //! Order quantity
+-    uint64_t Quantity;
+-    //! Order executed quantity
+-    uint64_t ExecutedQuantity;
+     //! Order leaves quantity
+     uint64_t LeavesQuantity;
+-
+-    //! Time in Force
+-    OrderTimeInForce TimeInForce;
+-
+     //! Order max visible quantity
+     /*!
+         This property allows to prepare 'iceberg'/'hidden' orders with the
+@@ -160,42 +187,11 @@
+         Supported only for limit and stop-limit orders!
+     */
+     uint64_t MaxVisibleQuantity;
++
+     //! Order hidden quantity
+     uint64_t HiddenQuantity() const noexcept { return (LeavesQuantity > MaxVisibleQuantity) ? (LeavesQuantity - MaxVisibleQuantity) : 0; }
+     //! Order visible quantity
+     uint64_t VisibleQuantity() const noexcept { return std::min(LeavesQuantity, MaxVisibleQuantity); }
+-
+-    //! Market order slippage
+-    /*!
+-        Slippage is useful to protect market order from executions at prices
+-        which are too far from the best price. If the slippage is provided
+-        for market order its execution will be stopped when the price run
+-        out of the market for the given slippage value. Zero slippage will
+-        allow to execute market order only at the best price, non executed
+-        part of the market order will be canceled.
+-
+-        Supported only for market and stop orders!
+-    */
+-    uint64_t Slippage;
+-
+-    //! Order trailing distance to market
+-    /*!
+-        Positive value represents absolute distance from the market.
+-        Negative value represents percentage distance from the market
+-        with 0.01% precision (-1 means 0.01, -10000 means 100%).
+-
+-        Supported only for trailing stop orders!
+-    */
+-    int64_t TrailingDistance;
+-    //! Order trailing step
+-    /*!
+-        Positive value represents absolute step from the market.
+-        Negative value represents percentage step from the market
+-        with 0.01% precision (-1 means 0.01%, -10000 means 100%).
+-
+-        Supported only for trailing stop orders!
+-    */
+-    int64_t TrailingStep;
+ 
+     Order() noexcept = default;
+     Order(uint64_t id, uint32_t symbol, OrderType type, OrderSide side, uint64_t price, uint64_t stop_price, uint64_t quantity,
+--- a/include/trader/matching/order.inl
++++ b/include/trader/matching/order.inl
+@@ -82,20 +82,20 @@
+ }
+ 
+ inline Order::Order(uint64_t id, uint32_t symbol, OrderType type, OrderSide side, uint64_t price, uint64_t stop_price, uint64_t quantity, OrderTimeInForce tif, uint64_t max_visible_quantity, uint64_t slippage, int64_t trailing_distance, int64_t trailing_step) noexcept
+-    : Id(id),
++    : StopPrice(stop_price),
++      Quantity(quantity),
++      ExecutedQuantity(0),
++      Slippage(slippage),
++      TrailingDistance(trailing_distance),
++      TrailingStep(trailing_step),
++      TimeInForce(tif),
++      Id(id),
+       SymbolId(symbol),
+       Type(type),
+       Side(side),
+       Price(price),
+-      StopPrice(stop_price),
+-      Quantity(quantity),
+-      ExecutedQuantity(0),
+       LeavesQuantity(quantity),
+-      TimeInForce(tif),
+-      MaxVisibleQuantity(max_visible_quantity),
+-      Slippage(slippage),
+-      TrailingDistance(trailing_distance),
+-      TrailingStep(trailing_step)
++      MaxVisibleQuantity(max_visible_quantity)
+ {
+ }
+ 

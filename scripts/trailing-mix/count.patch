@@ -1,0 +1,18 @@
+--- a/include/trader/matching/order.h
++++ b/include/trader/matching/order.h
+@@ -185,2 +185,3 @@
+         struct Values { int64_t distance, step; };
++        inline static size_t fresh = 0, copies = 0;
+         std::unique_ptr<Values> values;
+@@ -191,2 +192,5 @@
+             if (distance || step)
++            {
+                 values = std::make_unique<Values>(Values{distance, step});
++                ++fresh;
++            }
+@@ -196,2 +200,5 @@
+             if (other.values)
++            {
+                 values = std::make_unique<Values>(*other.values);
++                ++copies;
++            }

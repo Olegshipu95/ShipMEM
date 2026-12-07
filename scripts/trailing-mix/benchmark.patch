@@ -1,0 +1,148 @@
+--- a/performance/market_manager.cpp
++++ b/performance/market_manager.cpp
+@@ -79,31 +79,55 @@
+ class MyITCHHandler : public ITCHHandler
+ {
+ public:
+-    MyITCHHandler(MarketManager& market)
++    MyITCHHandler(MarketManager& market, unsigned percent)
+         : _market(market),
++          _percent(percent),
+           _messages(0),
+           _errors(0)
+     {}
+ 
+     size_t messages() const { return _messages; }
++    size_t trailing() const { return _trailing; }
+     size_t errors() const { return _errors; }
+ 
+ protected:
+     bool onMessage(const SystemEventMessage& message) override { ++_messages; return true; }
+-    bool onMessage(const StockDirectoryMessage& message) override { ++_messages; Symbol symbol(message.StockLocate, message.Stock); _market.AddSymbol(symbol); _market.AddOrderBook(symbol); return true; }
++    bool onMessage(const StockDirectoryMessage& message) override { ++_messages; Symbol symbol(message.StockLocate, message.Stock); _errors += _market.AddSymbol(symbol) != ErrorCode::OK; _errors += _market.AddOrderBook(symbol) != ErrorCode::OK; return true; }
+     bool onMessage(const StockTradingActionMessage& message) override { ++_messages; return true; }
+     bool onMessage(const RegSHOMessage& message) override { ++_messages; return true; }
+     bool onMessage(const MarketParticipantPositionMessage& message) override { ++_messages; return true; }
+     bool onMessage(const MWCBDeclineMessage& message) override { ++_messages; return true; }
+     bool onMessage(const MWCBStatusMessage& message) override { ++_messages; return true; }
+     bool onMessage(const IPOQuotingMessage& message) override { ++_messages; return true; }
+-    bool onMessage(const AddOrderMessage& message) override { ++_messages; _market.AddOrder(Order::Limit(message.OrderReferenceNumber, message.StockLocate, (message.BuySellIndicator == 'B') ? OrderSide::BUY : OrderSide::SELL, message.Price, message.Shares)); return true; }
+-    bool onMessage(const AddOrderMPIDMessage& message) override { ++_messages; _market.AddOrder(Order::Limit(message.OrderReferenceNumber, message.StockLocate, (message.BuySellIndicator == 'B') ? OrderSide::BUY : OrderSide::SELL, message.Price, message.Shares)); return true; }
+-    bool onMessage(const OrderExecutedMessage& message) override { ++_messages; _market.ExecuteOrder(message.OrderReferenceNumber, message.ExecutedShares); return true; }
+-    bool onMessage(const OrderExecutedWithPriceMessage& message) override { ++_messages; _market.ExecuteOrder(message.OrderReferenceNumber, message.ExecutionPrice, message.ExecutedShares); return true; }
+-    bool onMessage(const OrderCancelMessage& message) override { ++_messages; _market.ReduceOrder(message.OrderReferenceNumber, message.CanceledShares); return true; }
+-    bool onMessage(const OrderDeleteMessage& message) override { ++_messages; _market.DeleteOrder(message.OrderReferenceNumber); return true; }
+-    bool onMessage(const OrderReplaceMessage& message) override { ++_messages; _market.ReplaceOrder(message.OriginalOrderReferenceNumber, message.NewOrderReferenceNumber, message.Price, message.Shares); return true; }
++    template <class Message>
++    bool Add(const Message& message)
++    {
++        ++_messages;
++        const auto id = message.OrderReferenceNumber;
++        const auto side = message.BuySellIndicator == 'B' ? OrderSide::BUY : OrderSide::SELL;
++        // SplitMix64 finalizer. A fixed id always receives the same rank for all mixes.
++        uint64_t rank = id + UINT64_C(0x9e3779b97f4a7c15);
++        rank = (rank ^ (rank >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
++        rank = (rank ^ (rank >> 27)) * UINT64_C(0x94d049bb133111eb);
++        rank ^= rank >> 31;
++        if (rank % 100 < _percent)
++        {
++            ++_trailing;
++            _errors += _market.AddOrder(Order::TrailingStop(id, message.StockLocate, side,
++                message.Price, message.Shares, 10, 5)) != ErrorCode::OK;
++        }
++        else
++            _errors += _market.AddOrder(Order::Limit(id, message.StockLocate, side,
++                message.Price, message.Shares)) != ErrorCode::OK;
++        return true;
++    }
++    bool onMessage(const AddOrderMessage& message) override { return Add(message); }
++    bool onMessage(const AddOrderMPIDMessage& message) override { return Add(message); }
++    bool onMessage(const OrderExecutedMessage& message) override { ++_messages; _errors += _market.ExecuteOrder(message.OrderReferenceNumber, message.ExecutedShares) != ErrorCode::OK; return true; }
++    bool onMessage(const OrderExecutedWithPriceMessage& message) override { ++_messages; _errors += _market.ExecuteOrder(message.OrderReferenceNumber, message.ExecutionPrice, message.ExecutedShares) != ErrorCode::OK; return true; }
++    bool onMessage(const OrderCancelMessage& message) override { ++_messages; _errors += _market.ReduceOrder(message.OrderReferenceNumber, message.CanceledShares) != ErrorCode::OK; return true; }
++    bool onMessage(const OrderDeleteMessage& message) override { ++_messages; _errors += _market.DeleteOrder(message.OrderReferenceNumber) != ErrorCode::OK; return true; }
++    bool onMessage(const OrderReplaceMessage& message) override { ++_messages; _errors += _market.ReplaceOrder(message.OriginalOrderReferenceNumber, message.NewOrderReferenceNumber, message.Price, message.Shares) != ErrorCode::OK; return true; }
+     bool onMessage(const TradeMessage& message) override { ++_messages; return true; }
+     bool onMessage(const CrossTradeMessage& message) override { ++_messages; return true; }
+     bool onMessage(const BrokenTradeMessage& message) override { ++_messages; return true; }
+@@ -114,16 +138,24 @@
+ 
+ private:
+     MarketManager& _market;
++    unsigned _percent;
++    size_t _trailing = 0;
+     size_t _messages;
+     size_t _errors;
+ };
+ 
++#ifdef MIX_DIAGNOSTIC
++#include "snapshots.h"
++#endif
++
+ int main(int argc, char** argv)
+ {
+     auto parser = optparse::OptionParser().version("1.0.0.0");
+ 
+     parser.add_option("-i", "--input").dest("input").help("Input file name");
+ 
++    parser.add_option("--percent").dest("percent").type("int").set_default("0");
++
+     optparse::Values options = parser.parse_args(argc, argv);
+ 
+     // Print help
+@@ -135,7 +167,9 @@
+ 
+     MyMarketHandler market_handler;
+     MarketManager market(market_handler);
+-    MyITCHHandler itch_handler(market);
++    const unsigned percent = options.get("percent");
++    if (percent > 100) return 2;
++    MyITCHHandler itch_handler(market, percent);
+ 
+     // Open the input file or stdin
+     std::unique_ptr<Reader> input(new StdInput());
+@@ -151,12 +185,28 @@
+     uint8_t buffer[8192];
+     std::cout << "ITCH processing...";
+     uint64_t timestamp_start = Timestamp::nano();
++#ifdef MIX_DIAGNOSTIC
++    size_t next_snapshot = 250000;
++#endif
+     while ((size = input->Read(buffer, sizeof(buffer))) > 0)
+     {
+         // Process the buffer
+         itch_handler.Process(buffer, size);
++#ifdef MIX_DIAGNOSTIC
++        if (itch_handler.messages() >= next_snapshot)
++        {
++            Snapshot(market, itch_handler.messages());
++            next_snapshot += 250000;
++        }
++#endif
+     }
+     uint64_t timestamp_stop = Timestamp::nano();
++#ifdef MIX_DIAGNOSTIC
++    Snapshot(market, itch_handler.messages());
++#endif
++#ifdef MIX_COUNT
++    std::cerr << "cold " << Order::TrailingParameters::fresh << ' ' << Order::TrailingParameters::copies << '\n';
++#endif
+     std::cout << "Done!" << std::endl;
+ 
+     std::cout << std::endl;
+@@ -165,6 +215,8 @@
+ 
+     std::cout << std::endl;
+ 
++    std::cout << "Trailing adds: " << itch_handler.trailing() << '\n';
++    std::cout << "Final live: " << market.orders().size() << '\n';
+     size_t total_messages = itch_handler.messages();
+     size_t total_updates = market_handler.updates();
+ 
+@@ -193,5 +245,5 @@
+     std::cout << "Delete order operations: " << market_handler.delete_orders() << std::endl;
+     std::cout << "Execute order operations: " << market_handler.execute_orders() << std::endl;
+ 
+-    return 0;
++    return itch_handler.errors() || !market.orders().empty();
+ }

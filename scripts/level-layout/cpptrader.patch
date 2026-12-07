@@ -1,0 +1,341 @@
+--- a/source/trader/matching/order_book.cpp
++++ b/source/trader/matching/order_book.cpp
+@@ -7,10 +7,46 @@
+ */
+ 
+ #include "trader/matching/market_manager.h"
++#ifdef SHIPMEM_TRACE
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#endif
+ #include "trader/matching/order_book.h"
+ 
+ namespace CppTrader {
+ namespace Matching {
++#ifdef SHIPMEM_TRACE
++namespace {
++
++[[maybe_unused]] constexpr size_t CacheLine = 64;
++
++void TraceLifetime(const char* event, const LevelNode* level)
++{
++    timespec stamp{};
++    if (clock_gettime(CLOCK_MONOTONIC, &stamp) != 0)
++        std::abort();
++    std::fprintf(stderr, "%s,%lld,%p,%zu\n", event,
++        static_cast<long long>(stamp.tv_sec) * 1000000000 + stamp.tv_nsec,
++        static_cast<const void*>(level), sizeof(*level));
++#ifdef SHIPMEM_ALIGN_LEVEL
++    if (reinterpret_cast<uintptr_t>(level) % CacheLine != 0)
++        std::abort();
++#endif
++}
++
++void TraceOperation(const char* operation, const LevelNode* level, const OrderNode* order,
++                    bool front, bool back, bool level_change)
++{
++    std::fprintf(stderr, "%s,%p,%p,%p,%p,%u,%u,%u\n", operation,
++        static_cast<const void*>(level), static_cast<const void*>(order),
++        static_cast<const void*>(order->prev), static_cast<const void*>(order->next),
++        unsigned(front), unsigned(back), unsigned(level_change));
++}
++
++} // namespace
++#endif
++
+ 
+ OrderBook::OrderBook(MarketManager& manager, const Symbol& symbol)
+     : _manager(manager),
+@@ -34,35 +70,75 @@
+ {
+     // Release bid price levels
+     for (auto& bid : _bids)
++    {
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("release", &bid);
++#endif
+         _manager._level_pool.Release(&bid);
++    }
+     _bids.clear();
+ 
+     // Release ask price levels
+     for (auto& ask : _asks)
++    {
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("release", &ask);
++#endif
+         _manager._level_pool.Release(&ask);
++    }
+     _asks.clear();
+ 
+     // Release buy stop orders levels
+     for (auto& buy_stop : _buy_stop)
++    {
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("release", &buy_stop);
++#endif
+         _manager._level_pool.Release(&buy_stop);
++    }
+     _buy_stop.clear();
+ 
+     // Release sell stop orders levels
+     for (auto& sell_stop : _sell_stop)
++    {
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("release", &sell_stop);
++#endif
+         _manager._level_pool.Release(&sell_stop);
++    }
+     _sell_stop.clear();
+ 
+     // Release trailing buy stop orders levels
+     for (auto& trailing_buy_stop : _trailing_buy_stop)
++    {
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("release", &trailing_buy_stop);
++#endif
+         _manager._level_pool.Release(&trailing_buy_stop);
++    }
+     _trailing_buy_stop.clear();
+ 
+     // Release trailing sell stop orders levels
+     for (auto& trailing_sell_stop : _trailing_sell_stop)
++    {
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("release", &trailing_sell_stop);
++#endif
+         _manager._level_pool.Release(&trailing_sell_stop);
++    }
+     _trailing_sell_stop.clear();
+ }
+ 
++inline LevelNode* OrderBook::CreateLevelNode(LevelType type, uint64_t price)
++{
++#ifdef SHIPMEM_ALIGN_LEVEL
++    void* memory = _manager._level_memory_manager.malloc(sizeof(LevelNode), 64);
++    return memory ? new (memory) LevelNode(type, price) : nullptr;
++#else
++    return _manager._level_pool.Create(type, price);
++#endif
++}
++
+ LevelNode* OrderBook::AddLevel(OrderNode* order_ptr)
+ {
+     LevelNode* level_ptr = nullptr;
+@@ -70,7 +146,10 @@
+     if (order_ptr->IsBuy())
+     {
+         // Create a new price level
+-        level_ptr = _manager._level_pool.Create(LevelType::BID, order_ptr->Price);
++        level_ptr = CreateLevelNode(LevelType::BID, order_ptr->Price);
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("create", level_ptr);
++#endif
+ 
+         // Insert the price level into the bid collection
+         _bids.insert(*level_ptr);
+@@ -82,7 +161,10 @@
+     else
+     {
+         // Create a new price level
+-        level_ptr = _manager._level_pool.Create(LevelType::ASK, order_ptr->Price);
++        level_ptr = CreateLevelNode(LevelType::ASK, order_ptr->Price);
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("create", level_ptr);
++#endif
+ 
+         // Insert the price level into the ask collection
+         _asks.insert(*level_ptr);
+@@ -120,6 +202,9 @@
+     }
+ 
+     // Release the price level
++#ifdef SHIPMEM_TRACE
++    TraceLifetime("release", level_ptr);
++#endif
+     _manager._level_pool.Release(level_ptr);
+ 
+     return nullptr;
+@@ -144,6 +229,10 @@
+     level_ptr->VisibleVolume += order_ptr->VisibleQuantity();
+ 
+     // Link the new order to the orders list of the price level
++#ifdef SHIPMEM_TRACE
++    TraceOperation("add", level_ptr, order_ptr, level_ptr->OrderList.empty(), true,
++        update == UpdateType::ADD);
++#endif
+     level_ptr->OrderList.push_back(*order_ptr);
+     ++level_ptr->Orders;
+ 
+@@ -201,6 +290,10 @@
+     level_ptr->VisibleVolume -= order_ptr->VisibleQuantity();
+ 
+     // Unlink the empty order from the orders list of the price level
++#ifdef SHIPMEM_TRACE
++    TraceOperation("delete", level_ptr, order_ptr, order_ptr->prev == nullptr,
++        order_ptr->next == nullptr, level_ptr->TotalVolume == 0);
++#endif
+     level_ptr->OrderList.pop_current(*order_ptr);
+     --level_ptr->Orders;
+ 
+@@ -226,7 +319,10 @@
+     if (order_ptr->IsBuy())
+     {
+         // Create a new price level
+-        level_ptr = _manager._level_pool.Create(LevelType::ASK, order_ptr->StopPrice);
++        level_ptr = CreateLevelNode(LevelType::ASK, order_ptr->StopPrice);
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("create", level_ptr);
++#endif
+ 
+         // Insert the price level into the buy stop orders collection
+         _buy_stop.insert(*level_ptr);
+@@ -238,7 +334,10 @@
+     else
+     {
+         // Create a new price level
+-        level_ptr = _manager._level_pool.Create(LevelType::BID, order_ptr->StopPrice);
++        level_ptr = CreateLevelNode(LevelType::BID, order_ptr->StopPrice);
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("create", level_ptr);
++#endif
+ 
+         // Insert the price level into the sell stop orders collection
+         _sell_stop.insert(*level_ptr);
+@@ -276,6 +375,9 @@
+     }
+ 
+     // Release the price level
++#ifdef SHIPMEM_TRACE
++    TraceLifetime("release", level_ptr);
++#endif
+     _manager._level_pool.Release(level_ptr);
+ 
+     return nullptr;
+@@ -357,7 +459,10 @@
+     if (order_ptr->IsBuy())
+     {
+         // Create a new price level
+-        level_ptr = _manager._level_pool.Create(LevelType::ASK, order_ptr->StopPrice);
++        level_ptr = CreateLevelNode(LevelType::ASK, order_ptr->StopPrice);
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("create", level_ptr);
++#endif
+ 
+         // Insert the price level into the trailing buy stop orders collection
+         _trailing_buy_stop.insert(*level_ptr);
+@@ -369,7 +474,10 @@
+     else
+     {
+         // Create a new price level
+-        level_ptr = _manager._level_pool.Create(LevelType::BID, order_ptr->StopPrice);
++        level_ptr = CreateLevelNode(LevelType::BID, order_ptr->StopPrice);
++#ifdef SHIPMEM_TRACE
++        TraceLifetime("create", level_ptr);
++#endif
+ 
+         // Insert the price level into the trailing sell stop orders collection
+         _trailing_sell_stop.insert(*level_ptr);
+@@ -407,6 +515,9 @@
+     }
+ 
+     // Release the price level
++#ifdef SHIPMEM_TRACE
++    TraceLifetime("release", level_ptr);
++#endif
+     _manager._level_pool.Release(level_ptr);
+ 
+     return nullptr;
+--- a/performance/market_manager.cpp
++++ b/performance/market_manager.cpp
+@@ -11,6 +11,10 @@
+ #include "time/timestamp.h"
+ 
+ #include <OptionParser.h>
++
++#ifdef SHIPMEM_TRACE
++#include <cstdio>
++#endif
+ 
+ using namespace CppCommon;
+ using namespace CppTrader::ITCH;
+@@ -118,8 +122,42 @@
+     size_t _errors;
+ };
+ 
++#ifdef SHIPMEM_CHECKPOINTS
++static void PrintCheckpoint(const MarketManager& market, size_t messages)
++{
++    std::cout << "checkpoint " << messages << '\n';
++    for (const auto* book : market.order_books())
++    {
++        if (book == nullptr)
++            continue;
++        const auto best_price = [](const LevelNode* level) { return level ? level->Price : 0; };
++        std::cout << "book " << book->symbol().Id << ' ' << best_price(book->best_bid())
++                  << ' ' << best_price(book->best_ask()) << '\n';
++        for (const auto* levels : {&book->bids(), &book->asks()})
++            for (const auto& level : *levels)
++            {
++                std::cout << "level " << unsigned(level.Type) << ' ' << level.Price << ' '
++                          << level.TotalVolume << ' ' << level.HiddenVolume << ' '
++                          << level.VisibleVolume << ' ' << level.Orders << '\n';
++                for (const auto& order : level.OrderList)
++                    std::cout << "order " << order.Id << ' ' << order.SymbolId << ' '
++                              << unsigned(order.Type) << ' ' << unsigned(order.Side) << ' '
++                              << order.Price << ' ' << order.Quantity << ' '
++                              << order.ExecutedQuantity << ' ' << order.LeavesQuantity << ' '
++                              << order.MaxVisibleQuantity << ' ' << unsigned(order.TimeInForce)
++                              << '\n';
++            }
++    }
++}
++#endif
++
+ int main(int argc, char** argv)
+ {
++#ifdef SHIPMEM_TRACE
++    static char trace_buffer[1 << 20];
++    if (std::setvbuf(stderr, trace_buffer, _IOFBF, sizeof(trace_buffer)) != 0)
++        return 2;
++#endif
+     auto parser = optparse::OptionParser().version("1.0.0.0");
+ 
+     parser.add_option("-i", "--input").dest("input").help("Input file name");
+@@ -151,12 +189,25 @@
+     uint8_t buffer[8192];
+     std::cout << "ITCH processing...";
+     uint64_t timestamp_start = Timestamp::nano();
++#ifdef SHIPMEM_CHECKPOINTS
++    size_t checkpoint = 250000;
++#endif
+     while ((size = input->Read(buffer, sizeof(buffer))) > 0)
+     {
+         // Process the buffer
+         itch_handler.Process(buffer, size);
++#ifdef SHIPMEM_CHECKPOINTS
++        if (itch_handler.messages() >= checkpoint)
++        {
++            PrintCheckpoint(market, itch_handler.messages());
++            checkpoint += 250000;
++        }
++#endif
+     }
+     uint64_t timestamp_stop = Timestamp::nano();
++#ifdef SHIPMEM_CHECKPOINTS
++    PrintCheckpoint(market, itch_handler.messages());
++#endif
+     std::cout << "Done!" << std::endl;
+ 
+     std::cout << std::endl;
+--- a/include/trader/matching/order_book.h
++++ b/include/trader/matching/order_book.h
+@@ -140,6 +140,7 @@
+ 
+     // Price level management
+     LevelNode* GetNextLevel(LevelNode* level) noexcept;
++    LevelNode* CreateLevelNode(LevelType type, uint64_t price);
+     LevelNode* AddLevel(OrderNode* order_ptr);
+     LevelNode* DeleteLevel(OrderNode* order_ptr);
+ 

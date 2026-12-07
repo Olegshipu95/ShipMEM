@@ -1,0 +1,202 @@
+--- a/source/trader/matching/market_manager.cpp
++++ b/source/trader/matching/market_manager.cpp
+@@ -7,17 +7,39 @@
+ */
+ 
+ #include "trader/matching/market_manager.h"
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
+ 
+ namespace CppTrader {
+ namespace Matching {
+ 
++namespace {
++[[gnu::noinline]] void TraceOrder(const char* event, const OrderNode* order, uint64_t quantity = 0)
++{
++    timespec stamp{};
++    if (clock_gettime(CLOCK_MONOTONIC, &stamp) != 0)
++        std::abort();
++    std::fprintf(stderr, "%s,%lld,%p,%u,%llu,%llu,%llu,%lld,%lld\n", event,
++        static_cast<long long>(stamp.tv_sec) * 1000000000 + stamp.tv_nsec,
++        static_cast<const void*>(order), unsigned(order->Type),
++        static_cast<unsigned long long>(order->Id),
++        static_cast<unsigned long long>(order->LeavesQuantity),
++        static_cast<unsigned long long>(quantity),
++        static_cast<long long>(order->TrailingDistance), static_cast<long long>(order->TrailingStep));
++}
++}
++
+ MarketHandler MarketManager::_default;
+ 
+ MarketManager::~MarketManager()
+ {
+     // Release orders
+     for (const auto& order : _orders)
++    {
++        TraceOrder("free", order.second);
+         _order_pool.Release(order.second);
++    }
+     _orders.clear();
+ 
+     // Release order books
+@@ -207,6 +229,7 @@
+     {
+         // Create a new order
+         OrderNode* order_ptr = _order_pool.Create(new_order);
++        TraceOrder("create", order_ptr);
+ 
+         // Insert the order
+         if (!_orders.insert(std::make_pair(order_ptr->Id, order_ptr)).second)
+@@ -215,6 +238,7 @@
+             _market_handler.onDeleteOrder(*order_ptr);
+ 
+             // Release the order
++            TraceOrder("free", order_ptr);
+             _order_pool.Release(order_ptr);
+ 
+             return ErrorCode::ORDER_DUPLICATE;
+@@ -296,6 +320,7 @@
+     {
+         // Create a new order
+         OrderNode* order_ptr = _order_pool.Create(new_order);
++        TraceOrder("create", order_ptr);
+ 
+         // Insert the order
+         if (!_orders.insert(std::make_pair(order_ptr->Id, order_ptr)).second)
+@@ -304,6 +329,7 @@
+             _market_handler.onDeleteOrder(*order_ptr);
+ 
+             // Release the order
++            TraceOrder("free", order_ptr);
+             _order_pool.Release(order_ptr);
+ 
+             return ErrorCode::ORDER_DUPLICATE;
+@@ -376,6 +402,7 @@
+             {
+                 // Create a new order
+                 OrderNode* order_ptr = _order_pool.Create(new_order);
++                TraceOrder("create", order_ptr);
+ 
+                 // Insert the order
+                 if (!_orders.insert(std::make_pair(order_ptr->Id, order_ptr)).second)
+@@ -384,6 +411,7 @@
+                     _market_handler.onDeleteOrder(*order_ptr);
+ 
+                     // Release the order
++                    TraceOrder("free", order_ptr);
+                     _order_pool.Release(order_ptr);
+ 
+                     return ErrorCode::ORDER_DUPLICATE;
+@@ -414,6 +442,7 @@
+     {
+         // Create a new order
+         OrderNode* order_ptr = _order_pool.Create(new_order);
++        TraceOrder("create", order_ptr);
+ 
+         // Insert the order
+         if (!_orders.insert(std::make_pair(order_ptr->Id, order_ptr)).second)
+@@ -422,6 +451,7 @@
+             _market_handler.onDeleteOrder(*order_ptr);
+ 
+             // Release the order
++            TraceOrder("free", order_ptr);
+             _order_pool.Release(order_ptr);
+ 
+             return ErrorCode::ORDER_DUPLICATE;
+@@ -470,6 +500,7 @@
+     if (order_it == _orders.end())
+         return ErrorCode::ORDER_NOT_FOUND;
+     OrderNode* order_ptr = (OrderNode*)order_it->second;
++    TraceOrder("reduce", order_ptr, quantity);
+ 
+     // Get the valid order book for the order
+     OrderBook* order_book_ptr = (OrderBook*)GetOrderBook(order_ptr->SymbolId);
+@@ -541,6 +572,7 @@
+         _orders.erase(_orders.find(order_ptr->Id));
+ 
+         // Relase the order
++        TraceOrder("free", order_ptr);
+         _order_pool.Release(order_ptr);
+     }
+ 
+@@ -664,6 +696,7 @@
+         _orders.erase(_orders.find(order_ptr->Id));
+ 
+         // Relase the order
++        TraceOrder("free", order_ptr);
+         _order_pool.Release(order_ptr);
+     }
+ 
+@@ -758,6 +791,7 @@
+             _market_handler.onDeleteOrder(*order_ptr);
+ 
+             // Release the order
++            TraceOrder("free", order_ptr);
+             _order_pool.Release(order_ptr);
+ 
+             return ErrorCode::ORDER_DUPLICATE;
+@@ -788,6 +822,7 @@
+         _market_handler.onDeleteOrder(*order_ptr);
+ 
+         // Relase the order
++        TraceOrder("free", order_ptr);
+         _order_pool.Release(order_ptr);
+     }
+ 
+@@ -862,6 +897,7 @@
+     _orders.erase(_orders.find(order_ptr->Id));
+ 
+     // Relase the order
++    TraceOrder("free", order_ptr);
+     _order_pool.Release(order_ptr);
+ 
+     // Automatic order matching
+@@ -890,6 +926,7 @@
+     if (order_it == _orders.end())
+         return ErrorCode::ORDER_NOT_FOUND;
+     OrderNode* order_ptr = (OrderNode*)order_it->second;
++    TraceOrder("execute", order_ptr, quantity);
+ 
+     // Get the valid order book for the order
+     OrderBook* order_book_ptr = (OrderBook*)GetOrderBook(order_ptr->SymbolId);
+@@ -952,6 +989,7 @@
+         _orders.erase(_orders.find(order_ptr->Id));
+ 
+         // Relase the order
++        TraceOrder("free", order_ptr);
+         _order_pool.Release(order_ptr);
+     }
+ 
+@@ -981,6 +1019,7 @@
+     if (order_it == _orders.end())
+         return ErrorCode::ORDER_NOT_FOUND;
+     OrderNode* order_ptr = (OrderNode*)order_it->second;
++    TraceOrder("execute-price", order_ptr, quantity);
+ 
+     // Get the valid order book for the order
+     OrderBook* order_book_ptr = (OrderBook*)GetOrderBook(order_ptr->SymbolId);
+@@ -1043,6 +1082,7 @@
+         _orders.erase(_orders.find(order_ptr->Id));
+ 
+         // Relase the order
++        TraceOrder("free", order_ptr);
+         _order_pool.Release(order_ptr);
+     }
+ 
+@@ -1407,6 +1447,7 @@
+     _orders.erase(_orders.find(order_ptr->Id));
+ 
+     // Relase the order
++    TraceOrder("free", order_ptr);
+     _order_pool.Release(order_ptr);
+ 
+     return true;
+@@ -1445,6 +1486,7 @@
+         _orders.erase(_orders.find(order_ptr->Id));
+ 
+         // Relase the order
++        TraceOrder("free", order_ptr);
+         _order_pool.Release(order_ptr);
+     }
+ 
