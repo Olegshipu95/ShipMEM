@@ -2146,6 +2146,39 @@ TrailingParameters(int64_t distance, int64_t step)
 Для разделения также требуется сохранить семантику копирования, время
 жизни данных и поведение при отказе выделения памяти.
 
+\section{Следующие шаги}
+\begin{itemize}
+    \item Посмотреть, как после splitting упала производительность cold path.
+
+    \item Прочитать, как привязать L3 кэш к ядрам. Попробовать привязать, чтобы
+        улучшить baseline метрики.
+
+    \item WorkingSet в кэшах - сколько занято после прогона моего benchmark. Это
+        можно посмотреть через perf или memgrind. Понять, попадают ли все данные
+        в кэш (в частости из-за prefetch'ера). Если все попадает и все работает,
+        подумать, как увеличить объемы данных, чтобы оно все не попадало в L3.
+
+    \item Сделать baseline на разных WorkingSet и вывести графы, что изменяется
+        с точки зрения кэшей и производительности, а также насколько помогают
+        наши ручные оптимизации.
+
+    \item Посмотреть лимиты заявок в коде. Вдруг внутри кода есть какой-то Rate
+        Limiter, из-за чего даже увеличение Benchmark не нагрузит больше кэши и
+        систему. 
+
+    \item Запустить PGO и посмотреть, как изменится расположение данных.
+
+    \item Прочитать про bbcache из статьи "Cache-Conscious Structure
+        Definition". Так как утилита полезная, то подумать, насколько сложно её
+        будет реализовать вручную.
+
+    \item Сделать автоматическую оптимизацию splitting, reordering,
+            memory allocating в LLVM. Нужен MVP и результат
+
+    \item Посмотреть AoS -> SoA, попробовать реализовать.
+
+\end{itemize}
+
 \subsection{Отчет}
 
 
@@ -2452,17 +2485,5 @@ python3 scripts/trailing-mix/analyze.py --control "$work/control-01" \
 \end{lstlisting}
 
 
-\paragraph{Посмотреть}
-\begin{itemize}
-    \item прибить L3 к ядрам.
-    \item WorkingSet в кэшах - сколько занято, через perf или memgrind. 
-    \item ПОсмотреть лимиты в коде.
-    \item Запустить PGO
-    \item bbcache попробовать.
-    \item Сделать автоматическую тулзу с оптимизацией splitting, reordering,
-            memory allocating.
-    \item Сделать baseline на разных WorkingSet.
-    \item Посмотреть AoS -> SoA
-\end{itemize}
 
 \end{document}
